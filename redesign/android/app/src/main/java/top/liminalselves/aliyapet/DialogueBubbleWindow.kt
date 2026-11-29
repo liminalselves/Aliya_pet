@@ -16,7 +16,11 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /** 独立气泡只加载原有 DOM/CSS，不加载人物、WebGL 或会话计时器。入口均在主线程。 */
-internal class DialogueBubbleWindow(private val context: Context, private val wm: WindowManager) {
+internal class DialogueBubbleWindow(
+    private val context: Context,
+    private val wm: WindowManager,
+    private val maximumObscuringOpacity: Float? = null,
+) {
     private val main = Handler(Looper.getMainLooper())
     private val density get() = context.resources.displayMetrics.density
     private var web: WebView? = null
@@ -43,7 +47,7 @@ internal class DialogueBubbleWindow(private val context: Context, private val wm
     ).apply {
         @Suppress("DEPRECATION")
         gravity = Gravity.TOP or Gravity.LEFT
-        alpha = 1f
+        alpha = PetDisplayPolicy.passiveOverlayAlpha(Build.VERSION.SDK_INT, maximumObscuringOpacity)
         title = "Aliya dialogue"
         if (Build.VERSION.SDK_INT >= 28) {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES

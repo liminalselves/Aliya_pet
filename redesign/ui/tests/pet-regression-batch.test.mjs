@@ -604,12 +604,17 @@ test('独立原生气泡取消人物气泡带，保留动作余量、脚底与�
       _bubble: { isActive: true, el: { textContent: '独立气泡不会被人物窗口裁掉' } },
     });
     const r = app._fixedWindowRect();
-    near(r.h, baseH);
-    near(r.y + r.h, 650 - (bounds.minY + bounds.maxY) / 2 * s + baseH / 2);
+    const charW = (bounds.maxX - bounds.minX) * s;
+    const charH = (bounds.maxY - bounds.minY) * s;
+    near(r.w, charW * (1 + 2 * PetApp._wrapPadX));
+    near(r.h, charH * (1 + PetApp._wrapPadTop + PetApp._wrapPadBottom));
+    assert.ok(r.w < baseH * 0.5 / 1.1 && r.h < baseH, '独立气泡下悬浮窗应收紧无效透明边距，小于 1.39 对称外窗');
+    near(r.y + r.h, 650 - bounds.minY * s + charH * PetApp._wrapPadBottom);
     app._appliedRectX = r.x; app._appliedRectY = r.y;
     app._canvas = { getBoundingClientRect: () => ({ left: 0, top: 0, width: r.w, height: r.h }) };
     const t = app._modelViewportTransform();
     near(r.y + (t.originY - bounds.maxY * t.scale) / dpr, 650 - bounds.maxY * s);
+    near(r.y + (t.originY - bounds.minY * t.scale) / dpr, 650 - bounds.minY * s);
     near(t.scale / dpr, s);
     app._scaleTweenValue = () => s * 0.7;
     app._positionBubble();

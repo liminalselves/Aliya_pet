@@ -255,6 +255,17 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             }
         }
         web = PetWebViewFactory.create(this, ShellBridge(this))
+        web.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: android.view.View) {
+                applyTouchableRegion()
+            }
+            override fun onViewDetachedFromWindow(v: android.view.View) = Unit
+        })
+        web.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                applyTouchableRegion()
+            }
+        }
         attachNativeDrag()
         params = WindowManager.LayoutParams(
             w, h,
@@ -416,7 +427,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             dialogueBubble?.hide()
             return
         }
-        val bubble = dialogueBubble ?: DialogueBubbleWindow(this, wm).also { dialogueBubble = it }
+        val bubble = dialogueBubble ?: DialogueBubbleWindow(this, wm, maximumObscuringOpacity).also { dialogueBubble = it }
         bubble.update(json, params.x, params.y)
     }
 
@@ -425,7 +436,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             pinballCatchHud?.hide()
             return
         }
-        val hud = pinballCatchHud ?: PinballCatchHudWindow(this, wm).also { pinballCatchHud = it }
+        val hud = pinballCatchHud ?: PinballCatchHudWindow(this, wm, maximumObscuringOpacity).also { pinballCatchHud = it }
         hud.show(json, params.x, params.y)
     }
 
@@ -450,8 +461,14 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     tapCandidate = false
-                    if (Build.VERSION.SDK_INT < 33 && isTransparentAt(ev.x, ev.y)) {
+                    if (isTransparentAt(ev.x, ev.y)) {
                         lastTapAt = 0L
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            // API 33+ 由 TouchableRegion 在分发前过滤透明区；若因尺寸刚变更的竞态
+                            // 漏入透明 DOWN，立即重设剪影并忽略本次事件，避免临时切 NOT_TOUCHABLE 导致人物闪成半透明。
+                            applyTouchableRegion()
+                            return@listener true
+                        }
                         // 旧系统兼容：短暂放行后续触摸；已收到的 DOWN 无法重新分发给下层。
                         passThrough = true
                         applyDisplayToWindow()
@@ -624,9 +641,11 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
     private fun isTransparentAt(xPhys: Float, yPhys: Float): Boolean {
         if (passThrough) return false
         val mask = hitMask ?: return false
-        if (params.width <= 0 || params.height <= 0) return false
-        val gx = (xPhys / params.width * mask.cols).toInt().coerceIn(0, mask.cols - 1)
-        val gy = (yPhys / params.height * mask.rows).toInt().coerceIn(0, mask.rows - 1)
+        val width = if (web.width > 0) web.width else params.width
+        val height = if (web.height > 0) web.height else params.height
+        if (width <= 0 || height <= 0) return false
+        val gx = (xPhys / width * mask.cols).toInt().coerceIn(0, mask.cols - 1)
+        val gy = (yPhys / height * mask.rows).toInt().coerceIn(0, mask.rows - 1)
         return mask.data[gy * mask.cols + gx].toInt() == 0
     }
 
@@ -638,10 +657,12 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         if (Build.VERSION.SDK_INT < 33 || !windowAttached) return
         val region = Region()
         val mask = hitMask
-        if (!displaySettings.ignoresTouch && mask != null && params.width > 0 && params.height > 0) {
+        val width = if (web.width > 0) web.width else params.width
+        val height = if (web.height > 0) web.height else params.height
+        if (!displaySettings.ignoresTouch && mask != null && width > 0 && height > 0) {
             for (row in 0 until mask.rows) {
-                val top = row * params.height / mask.rows
-                val bottom = ((row + 1) * params.height + mask.rows - 1) / mask.rows
+                val top = row * height / mask.rows
+                val bottom = ((row + 1) * height + mask.rows - 1) / mask.rows
                 var col = 0
                 while (col < mask.cols) {
                     if (mask.data[row * mask.cols + col].toInt() == 0) {
@@ -650,8 +671,8 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
                     }
                     val start = col
                     while (col < mask.cols && mask.data[row * mask.cols + col].toInt() != 0) col++
-                    val left = start * params.width / mask.cols
-                    val right = (col * params.width + mask.cols - 1) / mask.cols
+                    val left = start * width / mask.cols
+                    val right = (col * width + mask.cols - 1) / mask.cols
                     region.op(Rect(left, top, right, bottom), Region.Op.UNION)
                 }
             }
@@ -699,7 +720,10 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         val changed = flags != params.flags || alpha != params.alpha
         params.flags = flags
         params.alpha = alpha
-        if (windowAttached && changed) updatePetWindow()
+        if (windowAttached && changed) {
+            updatePetWindow()
+            if (Build.VERSION.SDK_INT >= 33) web.post { applyTouchableRegion() }
+        }
     }
 
     override fun metricsJson(): String {

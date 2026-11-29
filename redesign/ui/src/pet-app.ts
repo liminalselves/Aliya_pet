@@ -317,6 +317,16 @@ export class PetApp {
 
   /** 悬浮窗静态头顶所需的气泡空间（CSS px，含画布已有顶部余量，≈3 行气泡 + 间隙）。 */
   private static readonly _WRAP_BUBBLE_BAND = 116;
+  /**
+   * 独立原生气泡下的安卓悬浮窗紧凑边距（相对静态包围盒宽/高的比例）：
+   * 正式 Core 全量矩阵（4104 场景 / 1,173,888 帧，15/30/60fps）实测最大越界：
+   * 左 15.99%、右 11.32%、顶 9.01%、底 1.50%；乘 1.05 安全系数后至少需水平 16.78%、顶 9.46%、底 1.58%。
+   * 取水平对称 17%（兼容 CSS 镜像翻转）、顶部 10%、底部 2%（拎起拉长与摆角由 liftMatrix 自动钳在画布内），
+   * 相比旧的对称 1.39×1.39 窗口减少约 46% 无效透明边距，并消除脚底大块空区与头顶气泡重叠。
+   */
+  private static readonly _wrapPadX = 0.17;
+  private static readonly _wrapPadTop = 0.1;
+  private static readonly _wrapPadBottom = 0.02;
 
   /** 旧 Android 壳保留 DOM 气泡路径；新壳不再为气泡扩大人物外窗。 */
   private _hasNativeBubble(): boolean {
@@ -1363,9 +1373,9 @@ export class PetApp {
   /** 合成层透明度不改变 WebGL 原始 alpha，命中采样及阈值保持原样。 */
   private _applyPetDisplay(s: PetSettings): void {
     const opacity = clampPetOpacity(s.petOpacity);
-    // Android 主界面的桌宠不受透明度影响，该设置只作用于悬浮窗。
-    const mainActivity = platform === 'android' && !this._wrapWindow;
-    if (this._canvas) this._canvas.style.opacity = mainActivity ? '' : String(opacity / 100);
+    // Android 主界面不受透明度影响；Android 悬浮窗由原生 WindowManager.LayoutParams.alpha
+    // 直接承担透明度（避免与 CSS opacity 叠加二次变暗，同时不改变 WebGL 原始 alpha 掩码）。
+    if (this._canvas) this._canvas.style.opacity = platform === 'android' ? '' : String(opacity / 100);
     // Android 主界面包含聊天：绝不对 Activity 整窗禁用触摸。
     const full = (platform !== 'android' || this._wrapWindow)
       && (s.fullClickThrough === true || opacity === 0);
@@ -3594,11 +3604,39 @@ export class PetApp {
     const baseH = 675 * PetApp._windowMarginRatio * this._settings.scale * k;
     const baseW =
       baseH * (this._model?.isReady() ? this._model.boundsAspect : 512 / 768);
-    const topPadding = b && s > 0 ? Math.max(0, (baseH - (b.maxY - b.minY) * s) / 2) : 0;
-    const band = this._hasNativeBubble() ? 0 : Math.max(0, PetApp._WRAP_BUBBLE_BAND - topPadding);
     // 比例 s 下保持脚底不动的原点（模型 Y 轴朝上 → 屏幕坐标减）
     const originY = this._originCssY + (b ? b.minY * (s - s0) : 0);
     const ccx = this._originCssX + (b ? ((b.minX + b.maxX) / 2) * s0 : 0);
+    if (this._hasNativeBubble()) {
+      // 新壳气泡为独立浮层：按静态包围盒的非对称动作包络收紧外窗，
+      // 既不裁剪任何动作/表情/拎起，又去掉头顶与脚底大量无效透明区域。
+      const ratioW = 1 + 2 * PetApp._wrapPadX;
+      const ratioH = 1 + PetApp._wrapPadTop + PetApp._wrapPadBottom;
+      if (b && s > 0) {
+        const charW = (b.maxX - b.minX) * s;
+        const charH = (b.maxY - b.minY) * s;
+        const headY = originY - b.maxY * s;
+        const w = charW * ratioW;
+        const h = charH * ratioH;
+        return {
+          x: ccx - w / 2,
+          y: headY - charH * PetApp._wrapPadTop,
+          w,
+          h,
+        };
+      }
+      const w = baseW * (ratioW / PetApp._renderMarginRatio);
+      const h = baseH * (ratioH / PetApp._renderMarginRatio);
+      const ccy = originY - (b ? ((b.minY + b.maxY) / 2) * s : 0);
+      return {
+        x: ccx - w / 2,
+        y: ccy - h / 2,
+        w,
+        h,
+      };
+    }
+    const topPadding = b && s > 0 ? Math.max(0, (baseH - (b.maxY - b.minY) * s) / 2) : 0;
+    const band = Math.max(0, PetApp._WRAP_BUBBLE_BAND - topPadding);
     const ccy = originY - (b ? ((b.minY + b.maxY) / 2) * s : 0);
     const w = baseW;
     const h = baseH + band;
@@ -3714,6 +3752,7 @@ export class PetApp {
       ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
       : PetApp._clipRect(PetApp._unionRect([canvasRect, ...extra]), window.innerWidth, window.innerHeight);
     this._hitMaskRect = region;
+    const nextGeometry = this._hitMaskGeometryKey();
     const cols = PetApp._hitMaskCols;
     const rows = Math.max(
       1,
@@ -3761,7 +3800,7 @@ export class PetApp {
       data.length === this._hitMaskData.length &&
       rows === this._hitMaskRows &&
       data.every((v, i) => v === this._hitMaskData[i]) &&
-      geometry === this._hitMaskGeometry &&
+      nextGeometry === this._hitMaskGeometry &&
       (androidWrap || now - this._hitMaskSentMs < 1000)
     ) {
       return; // Windows 仍需在原生 1.5s TTL 前刷新；相同剪影不能吞掉几何变化。
@@ -3769,7 +3808,7 @@ export class PetApp {
     this._hitMaskData = data;
     this._hitMaskRows = rows;
     this._hitMaskInteracting = interacting;
-    this._hitMaskGeometry = geometry;
+    this._hitMaskGeometry = nextGeometry;
     if (androidWrap) {
       // Android 悬浮窗：API 33+ 在输入分发前按整窗掩码裁剪可触摸区域。
       androidShell()?.setHitMask(cols, rows, data.join(''));

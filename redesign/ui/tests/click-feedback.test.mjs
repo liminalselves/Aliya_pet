@@ -402,9 +402,13 @@ test('Android主界面始终可交互，悬浮窗0%与完全穿透通过独立�
   const overlay = harness({ platform: 'android' }); overlay.app._wrapWindow = true;
   overlay.app._applyPetDisplay({ petOpacity: 0, fullClickThrough: false });
   assert.equal(overlay.app._fullClickThrough, true);
+  assert.equal(overlay.app._canvas.style.opacity, '', 'Android 悬浮窗由原生 params.alpha 承担透明度，不与 CSS 叠加');
+  overlay.app._applyPetDisplay({ petOpacity: 75, fullClickThrough: false });
+  assert.equal(overlay.app._fullClickThrough, false);
+  assert.equal(overlay.app._canvas.style.opacity, '');
   overlay.app._applyPetDisplay({ petOpacity: 100, fullClickThrough: false });
   assert.equal(overlay.app._fullClickThrough, false);
-  assert.deepEqual(overlay.displayCalls, [{ opacity: 0, full: false }, { opacity: 100, full: false }]);
+  assert.deepEqual(overlay.displayCalls, [{ opacity: 0, full: false }, { opacity: 75, full: false }, { opacity: 100, full: false }]);
   overlay.click(); assert.equal(overlay.lines.length, 1);
 });
 
