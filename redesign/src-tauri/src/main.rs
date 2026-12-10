@@ -22,10 +22,12 @@ use tauri::{
 /// 前端上报的像素占用掩码：透明区域鼠标穿透的命中表。
 /// 前端随掩码捎带参考矩形（物理像素）；Windows 命中优先使用当前原生矩形。
 /// pet 上报角色剪影；chat 上报面板/输入框矩形，各自独立判定。
+/// 内部按 1 bit/格紧缩存储（LSB-first），相对 1 byte/格节省 8× 内存与传输开销。
 struct HitMask {
     cols: u32,
     rows: u32,
-    data: Vec<u8>,
+    /// 位打包像素掩码：第 idx 格对应 `(bits[idx >> 3] >> (idx & 7)) & 1`。
+    bits: Vec<u8>,
     /// 指针按下期间（拖动/抚摸）强制可交互，防止穿透打断事件流。
     interacting: bool,
     /// 持久覆盖仅供 pet；不受动态掩码更新、手势锁或 TTL 影响。
@@ -43,7 +45,9 @@ struct HitMask {
     /// 掩码覆盖的客户区内矩形（物理 px，(x, y, w, h)）；None = 整个窗口。
     /// 区域外一律穿透，掩码陈旧时也只把区域内回退为可交互，透明大窗不吞点击。
     region: Option<(i32, i32, i32, i32)>,
-    updated: std::time::Instant,
+    /// 最近一次收到有效上报的时刻；None 表示尚未上报（即视为陈旧），
+    /// 避免在 Windows 冷启动 <1 小时内对 `Instant::now()` 做减法触发下溢 panic。
+    updated: Option<std::time::Instant>,
 }
 
 impl Default for HitMask {
@@ -51,7 +55,7 @@ impl Default for HitMask {
         Self {
             cols: 0,
             rows: 0,
-            data: Vec::new(),
+            bits: Vec::new(),
             interacting: false,
             full_click_through: false,
             awaiting_alpha: false,
@@ -62,10 +66,63 @@ impl Default for HitMask {
             win_w: 0,
             win_h: 0,
             region: None,
-            // 启动即视为陈旧：掩码到达前窗口正常接收事件
-            updated: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            updated: None,
         }
     }
+}
+
+/// 掩码与穿透状态的单调变更序号：轮询线程据此跳过无变化帧的加锁与重复判定。
+static HIT_MASK_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_hit_mask_rev() {
+    HIT_MASK_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn pack_mask_bytes(cells: &[u8]) -> Vec<u8> {
+    let mut bits = vec![0u8; cells.len().div_ceil(8)];
+    for (i, &v) in cells.iter().enumerate() {
+        if v != 0 {
+            bits[i >> 3] |= 1u8 << (i & 7);
+        }
+    }
+    bits
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// 按窗口标签区分的命中掩码表（pet / chat）。
@@ -87,6 +144,7 @@ fn game_mode() -> bool {
 /// 切换游戏模式并同步托盘勾选；开启时收起 chat，释放其持有的键盘焦点。
 fn set_game_mode(app: &tauri::AppHandle, on: bool) {
     GAME_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+    bump_hit_mask_rev();
     if let Some(item) = app.try_state::<GameModeMenuItem>() {
         let _ = item.0.set_checked(on);
     }
@@ -227,48 +285,58 @@ fn register_hotkey(thread: &HotkeyThread, id: i32, key: Option<(u32, u32)>) -> R
     rx.recv_timeout(std::time::Duration::from_secs(2)).map_err(|_| "快捷键线程无响应".to_string())?
 }
 
-/// 当前生效的游戏模式快捷键文本（规范化）；空串 = 未设置。
+/// 当前生效的全局快捷键配置（单一互斥锁统一管理，避免双锁检查的 TOCTOU 竞态与互换半途失锁）。
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct HotkeyConfig {
+    game: String,
+    pinball: String,
+}
+
 #[derive(Default)]
-struct GameModeHotkey(Mutex<String>);
-/// 当前生效的弹球模式快捷键文本（规范化）；空串 = 未设置。
-#[derive(Default)]
-struct PinballModeHotkey(Mutex<String>);
+struct HotkeyState(Mutex<HotkeyConfig>);
 /// 托盘「弹球模式」勾选项。
 struct PinballModeMenuItem(tauri::menu::CheckMenuItem<tauri::Wry>);
 
-fn apply_hotkey_setting(
-    app: &tauri::AppHandle,
-    hotkey_id: i32,
-    slot: &Mutex<String>,
-    other_slot: Option<&Mutex<String>>,
-    hotkey: String,
-    on_label: impl FnOnce(&str),
-) -> Result<String, String> {
-    let parsed = if hotkey.trim().is_empty() { None } else { Some(parse_hotkey(&hotkey)?) };
-    let label = parsed.as_ref().map(|p| p.2.clone()).unwrap_or_default();
-    if !label.is_empty() {
-        if let Some(other) = other_slot {
-            if let Ok(other_guard) = other.lock() {
-                if *other_guard == label {
-                    return Err("快捷键与另一个模式冲突，请换一个组合".into());
-                }
-            }
+fn sync_hotkey_menu_label(app: &tauri::AppHandle, hotkey_id: i32, label: &str) {
+    if hotkey_id == HOTKEY_GAME_MODE {
+        if let Some(item) = app.try_state::<GameModeMenuItem>() {
+            let _ = item.0.set_text(hotkey_menu_text("游戏模式", label));
+        }
+    } else if hotkey_id == HOTKEY_PINBALL_MODE {
+        if let Some(item) = app.try_state::<PinballModeMenuItem>() {
+            let _ = item.0.set_text(hotkey_menu_text("弹球模式", label));
         }
     }
-    let mut current = slot.lock().map_err(|e| e.to_string())?;
-    if *current == label { return Ok(label); }
+}
+
+fn apply_hotkey_locked(
+    app: &tauri::AppHandle,
+    cfg: &mut HotkeyConfig,
+    hotkey_id: i32,
+    hotkey: &str,
+) -> Result<String, String> {
+    let parsed = if hotkey.trim().is_empty() { None } else { Some(parse_hotkey(hotkey)?) };
+    let label = parsed.as_ref().map(|p| p.2.clone()).unwrap_or_default();
+    let other_label = if hotkey_id == HOTKEY_GAME_MODE { &cfg.pinball } else { &cfg.game };
+    if !label.is_empty() && other_label == &label {
+        return Err("快捷键与另一个模式冲突，请换一个组合".into());
+    }
+    let current = if hotkey_id == HOTKEY_GAME_MODE { &mut cfg.game } else { &mut cfg.pinball };
+    if *current == label {
+        return Ok(label);
+    }
     #[cfg(windows)]
     {
         let thread = app.try_state::<HotkeyThread>().ok_or("快捷键线程未启动")?;
         if let Err(error) = register_hotkey(&thread, hotkey_id, parsed.as_ref().map(|p| (p.0, p.1))) {
             // 恢复原快捷键，失败的改动不让旧键也失效。
-            let old = (!current.is_empty()).then(|| parse_hotkey(&current).ok()).flatten();
+            let old = (!current.is_empty()).then(|| parse_hotkey(current).ok()).flatten();
             let _ = register_hotkey(&thread, hotkey_id, old.map(|p| (p.0, p.1)));
             return Err(error);
         }
     }
     *current = label.clone();
-    on_label(&label);
+    sync_hotkey_menu_label(app, hotkey_id, &label);
     Ok(label)
 }
 
@@ -276,39 +344,17 @@ fn apply_hotkey_setting(
 /// 成功返回规范化文本，同步托盘菜单文字。值未变时不重复注册。
 #[tauri::command]
 fn set_game_mode_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<String, String> {
-    let slot = app.state::<GameModeHotkey>();
-    let other = app.try_state::<PinballModeHotkey>();
-    apply_hotkey_setting(
-        &app,
-        HOTKEY_GAME_MODE,
-        &slot.0,
-        other.as_ref().map(|s| &s.0),
-        hotkey,
-        |label| {
-            if let Some(item) = app.try_state::<GameModeMenuItem>() {
-                let _ = item.0.set_text(hotkey_menu_text("游戏模式", label));
-            }
-        },
-    )
+    let state = app.state::<HotkeyState>();
+    let mut cfg = state.0.lock().map_err(|e| e.to_string())?;
+    apply_hotkey_locked(&app, &mut cfg, HOTKEY_GAME_MODE, &hotkey)
 }
 
 /// 设置弹球模式快捷键（空串 = 不使用快捷键）。
 #[tauri::command]
 fn set_pinball_mode_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<String, String> {
-    let slot = app.state::<PinballModeHotkey>();
-    let other = app.try_state::<GameModeHotkey>();
-    apply_hotkey_setting(
-        &app,
-        HOTKEY_PINBALL_MODE,
-        &slot.0,
-        other.as_ref().map(|s| &s.0),
-        hotkey,
-        |label| {
-            if let Some(item) = app.try_state::<PinballModeMenuItem>() {
-                let _ = item.0.set_text(hotkey_menu_text("弹球模式", label));
-            }
-        },
-    )
+    let state = app.state::<HotkeyState>();
+    let mut cfg = state.0.lock().map_err(|e| e.to_string())?;
+    apply_hotkey_locked(&app, &mut cfg, HOTKEY_PINBALL_MODE, &hotkey)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +393,7 @@ fn plan_hotkey_sync(
 }
 
 /// 成对同步游戏模式与弹球模式快捷键（启动加载设置 / 批量设置变更用）。
+/// 全程持同一互斥锁执行，任一步注册失败时自动回滚至原绑定，避免互换中途丢失快捷键。
 #[tauri::command]
 fn sync_mode_hotkeys(
     app: tauri::AppHandle,
@@ -362,35 +409,29 @@ fn sync_mode_hotkeys(
     };
     let next_g = parse_opt(&game_hotkey)?;
     let next_b = parse_opt(&pinball_hotkey)?;
-    let cur_g = app
-        .state::<GameModeHotkey>()
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone();
-    let cur_b = app
-        .state::<PinballModeHotkey>()
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone();
-    let steps = plan_hotkey_sync(&cur_g, &cur_b, &next_g, &next_b)?;
-    let mut first_err: Option<String> = None;
+    let state = app.state::<HotkeyState>();
+    let mut cfg = state.0.lock().map_err(|e| e.to_string())?;
+    let prev = cfg.clone();
+    let steps = plan_hotkey_sync(&prev.game, &prev.pinball, &next_g, &next_b)?;
     for step in steps {
         let res = match step {
-            HotkeySyncStep::Game(v) => set_game_mode_hotkey(app.clone(), v),
-            HotkeySyncStep::Pinball(v) => set_pinball_mode_hotkey(app.clone(), v),
+            HotkeySyncStep::Game(v) => apply_hotkey_locked(&app, &mut cfg, HOTKEY_GAME_MODE, &v),
+            HotkeySyncStep::Pinball(v) => apply_hotkey_locked(&app, &mut cfg, HOTKEY_PINBALL_MODE, &v),
         };
         if let Err(err) = res {
-            if first_err.is_none() {
-                first_err = Some(err);
+            // 原子回滚到同步前配置，避免互换第一步清键后失败导致原热键失效。
+            if let Ok(rollback) = plan_hotkey_sync(&cfg.game, &cfg.pinball, &prev.game, &prev.pinball) {
+                for rb in rollback {
+                    let _ = match rb {
+                        HotkeySyncStep::Game(v) => apply_hotkey_locked(&app, &mut cfg, HOTKEY_GAME_MODE, &v),
+                        HotkeySyncStep::Pinball(v) => apply_hotkey_locked(&app, &mut cfg, HOTKEY_PINBALL_MODE, &v),
+                    };
+                }
             }
+            return Err(err);
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 fn hotkey_menu_text(title: &str, hotkey: &str) -> String {
@@ -467,9 +508,10 @@ mod hotkey_tests {
 #[allow(clippy::too_many_arguments)]
 fn update_hit_mask(
     state: tauri::State<HitMaskState>,
-    cols: u32,
-    rows: u32,
-    data: Vec<u8>,
+    cols: Option<u32>,
+    rows: Option<u32>,
+    data: Option<Vec<u8>>,
+    data_bits: Option<String>,
     interacting: bool,
     win_x: i32,
     win_y: i32,
@@ -487,9 +529,19 @@ fn update_hit_mask(
         let m = map
             .entry(label.unwrap_or_else(|| "pet".to_string()))
             .or_default();
-        m.cols = cols;
-        m.rows = rows;
-        m.data = data;
+        if let (Some(c), Some(r)) = (cols, rows) {
+            if let Some(encoded) = data_bits {
+                if let Some(decoded) = decode_base64(&encoded) {
+                    m.cols = c;
+                    m.rows = r;
+                    m.bits = decoded;
+                }
+            } else if let Some(cells) = data {
+                m.cols = c;
+                m.rows = r;
+                m.bits = pack_mask_bytes(&cells);
+            }
+        }
         m.interacting = interacting;
         m.launcher_rect = launcher_rect.filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0);
         m.sticky = sticky.unwrap_or(false);
@@ -501,10 +553,11 @@ fn update_hit_mask(
             (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Some((x, y, w, h)),
             _ => None,
         };
-        m.updated = std::time::Instant::now();
-        if m.cols > 0 && m.rows > 0 && m.data.len() == (m.cols as usize) * (m.rows as usize) {
+        m.updated = Some(std::time::Instant::now());
+        if m.has_valid_mask() {
             m.awaiting_alpha = false;
         }
+        bump_hit_mask_rev();
     }
 }
 
@@ -515,14 +568,36 @@ fn set_pet_click_through(state: tauri::State<HitMaskState>, enabled: bool) -> Re
     let mut map = state.lock().map_err(|e| e.to_string())?;
     let pet = map.entry("pet".to_string()).or_default();
     pet.set_full_click_through(enabled);
+    bump_hit_mask_rev();
     Ok(())
 }
 
 impl HitMask {
+    fn expected_bits_len(&self) -> Option<usize> {
+        let cells = (self.cols as usize).checked_mul(self.rows as usize)?;
+        (cells > 0).then(|| cells.div_ceil(8))
+    }
+
+    fn has_valid_mask(&self) -> bool {
+        self.expected_bits_len()
+            .is_some_and(|need| self.bits.len() == need)
+    }
+
+    fn is_stale(&self) -> bool {
+        self.updated
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(1500))
+    }
+
+    fn cell_opaque(&self, idx: usize) -> Option<bool> {
+        let byte_idx = idx >> 3;
+        self.bits
+            .get(byte_idx)
+            .map(|&b| ((b >> (idx & 7)) & 1) != 0)
+    }
+
     fn set_full_click_through(&mut self, enabled: bool) {
         if !enabled && self.full_click_through {
-            self.awaiting_alpha = self.cols == 0 || self.rows == 0
-                || self.updated.elapsed() > std::time::Duration::from_millis(1500);
+            self.awaiting_alpha = !self.has_valid_mask() || self.is_stale();
         }
         self.full_click_through = enabled;
         if enabled { self.interacting = false; }
@@ -553,7 +628,7 @@ fn want_ignore_at(mask: Option<&HitMask>, pt: (i32, i32), rect: Option<(i32, i32
             });
         return Some(!over_launcher);
     }
-    let stale = !m.sticky && m.updated.elapsed() > std::time::Duration::from_millis(1500);
+    let stale = !m.sticky && m.is_stale();
     // 指针按下期间整窗接收，拖动/抚摸的事件流不被穿透打断。
     if m.interacting { return Some(false); }
     if w <= 0 || h <= 0 { return Some(false); }
@@ -574,7 +649,7 @@ fn want_ignore_at(mask: Option<&HitMask>, pt: (i32, i32), rect: Option<(i32, i32
     let gx = (lx as u32 * m.cols / rw as u32).min(m.cols - 1);
     let gy = (ly as u32 * m.rows / rh as u32).min(m.rows - 1);
     let idx = (gy * m.cols + gx) as usize;
-    Some(m.data.get(idx).copied().unwrap_or(1) == 0)
+    Some(!m.cell_opaque(idx).unwrap_or(true))
 }
 
 #[cfg(all(test, windows))]
@@ -582,9 +657,9 @@ mod hit_mask_tests {
     use super::*;
 
     fn mask() -> HitMask {
-        HitMask { cols: 2, rows: 2, data: vec![0, 1, 1, 0],
+        HitMask { cols: 2, rows: 2, bits: pack_mask_bytes(&[0, 1, 1, 0]),
             win_x: 10, win_y: 20, win_w: 100, win_h: 100,
-            updated: std::time::Instant::now(), ..HitMask::default() }
+            updated: Some(std::time::Instant::now()), ..HitMask::default() }
     }
 
     #[test]
@@ -606,9 +681,9 @@ mod hit_mask_tests {
         assert_eq!(want_ignore_at(Some(&m), (-500, -500), None), Some(false));
         m.interacting = false;
         assert_eq!(want_ignore_at(Some(&m), (20, 30), None), Some(true));
-        m.updated -= std::time::Duration::from_secs(2);
+        m.updated = None;
         assert_eq!(want_ignore_at(Some(&m), (20, 30), None), Some(false));
-        m.updated = std::time::Instant::now();
+        m.updated = Some(std::time::Instant::now());
         assert_eq!(want_ignore_at(Some(&m), (20, 30), None), Some(true));
     }
 
@@ -620,7 +695,7 @@ mod hit_mask_tests {
         assert_eq!(want_ignore_at(Some(&m), (20, 30), None), Some(true), "区域外穿透");
         assert_eq!(want_ignore_at(Some(&m), (60, 70), None), Some(true), "区域内透明格");
         assert_eq!(want_ignore_at(Some(&m), (90, 70), None), Some(false), "区域内不透明格");
-        m.updated -= std::time::Duration::from_secs(2);
+        m.updated = None;
         assert_eq!(want_ignore_at(Some(&m), (20, 30), None), Some(true), "陈旧时区域外仍穿透");
         assert_eq!(want_ignore_at(Some(&m), (60, 70), None), Some(false), "陈旧时区域内回退可交互");
         m.interacting = true;
@@ -631,7 +706,7 @@ mod hit_mask_tests {
     fn full_override_survives_stale_gesture_and_restores_same_alpha() {
         let mut pet = mask();
         let chat = mask();
-        pet.updated -= std::time::Duration::from_secs(20);
+        pet.updated = None;
         pet.interacting = true;
         pet.set_full_click_through(true);
         assert_eq!(want_ignore_at(Some(&pet), (70, 30), None), Some(true));
@@ -641,7 +716,7 @@ mod hit_mask_tests {
         pet.set_full_click_through(false);
         pet.set_full_click_through(false);
         assert_eq!(want_ignore_at(Some(&pet), (70, 30), None), Some(true), "陈旧剪影不得恢复矩形拦截");
-        pet.updated = std::time::Instant::now();
+        pet.updated = Some(std::time::Instant::now());
         pet.awaiting_alpha = false; // update_hit_mask 收到有效真实剪影后解除等待
         assert_eq!(want_ignore_at(Some(&pet), (20, 30), None), Some(true));
         assert_eq!(want_ignore_at(Some(&pet), (70, 30), None), Some(false));
@@ -659,7 +734,7 @@ mod hit_mask_tests {
             assert_eq!(want_ignore_at(Some(&pet), (x + size * 7 / 10, y + size / 10), rect), Some(true), "人物本体仍穿透");
             assert_eq!(want_ignore_at(Some(&pet), (x + size / 10, y + size / 10), rect), Some(true), "原透明区仍穿透");
         }
-        pet.updated -= std::time::Duration::from_secs(20);
+        pet.updated = None;
         pet.set_full_click_through(false);
         assert!(pet.awaiting_alpha);
         assert_eq!(want_ignore_at(Some(&pet), (60, 90), None), Some(false), "等候真实剪影时按钮不失效");
@@ -681,10 +756,37 @@ mod hit_mask_tests {
     #[test]
     fn missing_cells_are_opaque_and_outside_keeps_state() {
         let mut m = mask();
-        m.data.clear();
+        m.bits.clear();
         assert_eq!(want_ignore_at(Some(&m), (20, 30), None), Some(false));
         assert_eq!(want_ignore_at(Some(&m), (110, 30), None), None);
         assert_eq!(want_ignore_at(None, (20, 30), None), None);
+    }
+
+    #[test]
+    fn bit_packed_base64_and_default_cold_boot_safety() {
+        // 验证默认构造不依赖 Instant 减法，且初始视为陈旧
+        let def = HitMask::default();
+        assert!(def.is_stale());
+        assert!(!def.has_valid_mask());
+        // 8 个像素：0,1,0,1,1,0,0,1 -> 0b1001_1010 = 0x9A -> base64 "mg=="
+        let raw = vec![0, 1, 0, 1, 1, 0, 0, 1];
+        let packed = pack_mask_bytes(&raw);
+        assert_eq!(packed, vec![0x9A]);
+        let decoded = decode_base64("mg==").expect("valid base64");
+        assert_eq!(decoded, packed);
+        assert!(decode_base64("bad!").is_none());
+        assert!(decode_base64("abc").is_none());
+        let m = HitMask {
+            cols: 4, rows: 2, bits: decoded,
+            win_x: 0, win_y: 0, win_w: 40, win_h: 20,
+            updated: Some(std::time::Instant::now()), ..HitMask::default()
+        };
+        assert!(m.has_valid_mask());
+        for (i, &expected) in raw.iter().enumerate() {
+            assert_eq!(m.cell_opaque(i), Some(expected != 0));
+        }
+        // 3 字节无填充 Base64 向量与前端 packHitMaskBitsBase64 对齐
+        assert_eq!(decode_base64("AQID"), Some(vec![0x01, 0x02, 0x03]));
     }
 }
 
@@ -701,22 +803,34 @@ fn spawn_click_through(app: tauri::AppHandle, state: HitMaskState) {
         let mut ignoring: std::collections::HashMap<&str, bool> = Default::default();
         let mut last_emit = (i32::MIN, i32::MIN);
         let mut last_emit_at = std::time::Instant::now();
-        // 窗口句柄在应用生命周期内不变：缓存一次，轮询里直接用 Win32 查询。
-        // tauri 的 is_visible()/hwnd() 每次都要投递到主线程事件循环再等结果，
-        // 60Hz × 2 个窗口的跨线程往返是空闲时主进程 CPU 的主要来源。
+        // 缓存窗口对象与句柄：避免 60Hz 循环内反复走 HashMap 查询或主线程往返。
+        let mut windows: std::collections::HashMap<&str, tauri::WebviewWindow> = Default::default();
         let mut handles: std::collections::HashMap<&str, isize> = Default::default();
+        let mut last_checked: std::collections::HashMap<&str, ((i32, i32), Option<(i32, i32, i32, i32)>, u64, std::time::Instant)> = Default::default();
         let mut pendant_last: Option<(i32, i32)> = None;
-        let mut cursor_tails: std::collections::HashMap<isize, (i32, i32)> = Default::default();
+        let mut cursor_tails: std::collections::HashMap<isize, ((i32, i32), u64)> = Default::default();
+        let mut tail_tick: u64 = 0;
+        let mut sleep_ms: u64 = 16;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
             if unsafe { GetCursorPos(&mut pt) } == 0 {
                 continue;
             }
-            follow_pendant(&app, &mut handles, &mut pendant_last, &mut cursor_tails, pt);
+            let pendant_visible = follow_pendant(&app, &mut handles, &mut pendant_last, &mut cursor_tails, &mut tail_tick, pt);
+            let mut any_visible = pendant_visible;
+            let rev = HIT_MASK_REV.load(std::sync::atomic::Ordering::Acquire);
+            let now = std::time::Instant::now();
             for label in ["pet", "chat"] {
-                let Some(win) = app.get_webview_window(label) else {
-                    continue;
+                let win = match windows.get(label) {
+                    Some(w) => w,
+                    None => match app.get_webview_window(label) {
+                        Some(w) => {
+                            windows.insert(label, w);
+                            windows.get(label).unwrap()
+                        }
+                        None => continue,
+                    },
                 };
                 let hwnd = match handles.get(label) {
                     Some(&h) => h,
@@ -726,21 +840,23 @@ fn spawn_click_through(app: tauri::AppHandle, state: HitMaskState) {
                     },
                 };
                 if unsafe { IsWindowVisible(hwnd as _) } == 0 {
+                    last_checked.remove(label);
                     if ignoring.insert(label, false).unwrap_or(false) {
                         let _ = win.set_ignore_cursor_events(false);
                     }
                     continue;
                 }
+                any_visible = true;
                 if label == "pet" {
                     // 位置变化广播节流到 ~30Hz（视线不需要更高频率，每次 emit 都是一次 WebView2 IPC）；
                     // 静止时每秒补发，确保页面重载/恢复不会丢失目标。节流只延后，不丢最终位置。
                     let moved = pt.x != last_emit.0 || pt.y != last_emit.1;
-                    let since = last_emit_at.elapsed();
+                    let since = now.saturating_duration_since(last_emit_at);
                     if (moved && since >= std::time::Duration::from_millis(32))
                         || since >= std::time::Duration::from_secs(1)
                     {
                         last_emit = (pt.x, pt.y);
-                        last_emit_at = std::time::Instant::now();
+                        last_emit_at = now;
                         let _ = win.emit("global-mouse", json!({ "x": pt.x, "y": pt.y }));
                     }
                 }
@@ -750,6 +866,17 @@ fn spawn_click_through(app: tauri::AppHandle, state: HitMaskState) {
                     (unsafe { GetWindowRect(hwnd as _, &mut r) } != 0)
                         .then_some((r.left, r.top, r.right - r.left, r.bottom - r.top))
                 };
+                // 光标、窗口几何、掩码版本号都未变化且未到 TTL 复检间隔时，跳过加锁与重复命中计算。
+                if let Some(&(prev_pt, prev_rect, prev_rev, prev_at)) = last_checked.get(label) {
+                    if prev_pt == (pt.x, pt.y)
+                        && prev_rect == rect
+                        && prev_rev == rev
+                        && now.saturating_duration_since(prev_at) < std::time::Duration::from_millis(400)
+                    {
+                        continue;
+                    }
+                }
+                last_checked.insert(label, ((pt.x, pt.y), rect, rev, now));
                 let want = if game_mode() { true } else {
                     let Ok(map) = state.lock() else { continue };
                     match want_ignore_at(map.get(label), (pt.x, pt.y), rect) {
@@ -765,15 +892,20 @@ fn spawn_click_through(app: tauri::AppHandle, state: HitMaskState) {
                     println!("[{label}] click-through ignore = {want}");
                 }
             }
+            // 所有受管透明窗口均隐藏时退到 100ms 低频检测，空闲时不 60Hz 空转。
+            sleep_ms = if any_visible { 16 } else { 100 };
         }
     });
 }
 
 /// 当前光标「尾部」相对热点的偏移（物理 px）：光标位图里最下面一行可见像素的中点。
 /// 箭头是箭杆末端，I 形是底端；随光标形状、系统光标大小和 DPI 自动适配。
-/// 结果按光标句柄缓存；读取失败返回 (0, 0)，即挂在热点上。
+/// 结果按光标句柄 LRU 缓存；读取失败返回 (0, 0)，即挂在热点上。
 #[cfg(windows)]
-fn cursor_tail_offset(cache: &mut std::collections::HashMap<isize, (i32, i32)>) -> (i32, i32) {
+fn cursor_tail_offset(
+    cache: &mut std::collections::HashMap<isize, ((i32, i32), u64)>,
+    tick: &mut u64,
+) -> (i32, i32) {
     use windows_sys::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS, HBITMAP,
@@ -785,7 +917,11 @@ fn cursor_tail_offset(cache: &mut std::collections::HashMap<isize, (i32, i32)>) 
         return (0, 0);
     }
     let key = ci.hCursor as isize;
-    if let Some(&v) = cache.get(&key) { return v; }
+    *tick = tick.wrapping_add(1);
+    if let Some((v, last_used)) = cache.get_mut(&key) {
+        *last_used = *tick;
+        return *v;
+    }
     let mut info: ICONINFO = unsafe { std::mem::zeroed() };
     if unsafe { GetIconInfo(ci.hCursor, &mut info) } == 0 { return (0, 0); }
     let read = |bmp: HBITMAP| -> Option<(i32, i32, Vec<u8>)> {
@@ -815,55 +951,73 @@ fn cursor_tail_offset(cache: &mut std::collections::HashMap<isize, (i32, i32)>) 
         if !info.hbmColor.is_null() { DeleteObject(info.hbmColor as _); }
     }
     let Some((mw, mh, mbuf)) = mask else { return (0, 0) };
-    // 彩色光标：有 alpha 用 alpha，否则看 AND 掩码；单色光标：掩码上半 AND、下半 XOR。
-    let (w, h, visible): (i32, i32, Box<dyn Fn(i32, i32) -> bool>) = match &color {
+    // 零拷贝扫描：直接从底行向上找首个和最后一个可见像素，避免位图克隆与逐行 Vec 分配。
+    let mut result = (0, 0);
+    match &color {
         Some((cw, ch, cbuf)) => {
-            let has_alpha = cbuf.chunks_exact(4).any(|p| p[3] != 0);
             let (cw, ch) = (*cw, *ch);
-            let cbuf = cbuf.clone();
-            let mbuf = mbuf.clone();
-            (cw, ch, Box::new(move |x, y| {
-                let i = ((y * cw + x) * 4) as usize;
-                if has_alpha { cbuf[i + 3] > 16 } else { y < mh && x < mw && mbuf[((y * mw + x) * 4) as usize] == 0 }
-            }))
+            let has_alpha = cbuf.chunks_exact(4).any(|p| p[3] != 0);
+            for y in (0..ch).rev() {
+                let mut first = None;
+                let mut last = 0;
+                for x in 0..cw {
+                    let vis = if has_alpha {
+                        cbuf[((y * cw + x) * 4 + 3) as usize] > 16
+                    } else {
+                        y < mh && x < mw && mbuf[((y * mw + x) * 4) as usize] == 0
+                    };
+                    if vis {
+                        if first.is_none() { first = Some(x); }
+                        last = x;
+                    }
+                }
+                if let Some(fx) = first {
+                    result = ((fx + last) / 2 - info.xHotspot as i32, y - info.yHotspot as i32);
+                    break;
+                }
+            }
         }
         None => {
             let h = mh / 2;
-            let mbuf = mbuf.clone();
-            (mw, h, Box::new(move |x, y| {
-                let and = mbuf[((y * mw + x) * 4) as usize];
-                let xor = mbuf[(((y + h) * mw + x) * 4) as usize];
-                and == 0 || xor != 0
-            }))
-        }
-    };
-    let mut result = (0, 0);
-    'rows: for y in (0..h).rev() {
-        let xs: Vec<i32> = (0..w).filter(|&x| visible(x, y)).collect();
-        if !xs.is_empty() {
-            let cx = (xs[0] + xs[xs.len() - 1]) / 2;
-            result = (cx - info.xHotspot as i32, y - info.yHotspot as i32);
-            break 'rows;
+            for y in (0..h).rev() {
+                let mut first = None;
+                let mut last = 0;
+                for x in 0..mw {
+                    let and = mbuf[((y * mw + x) * 4) as usize];
+                    let xor = mbuf[(((y + h) * mw + x) * 4) as usize];
+                    if and == 0 || xor != 0 {
+                        if first.is_none() { first = Some(x); }
+                        last = x;
+                    }
+                }
+                if let Some(fx) = first {
+                    result = ((fx + last) / 2 - info.xHotspot as i32, y - info.yHotspot as i32);
+                    break;
+                }
+            }
         }
     }
-    // 动画光标会不断换句柄：缓存只留最近用到的一批，超限直接清空重建。
-    if cache.len() >= 64 { cache.clear(); }
-    cache.insert(key, result);
+    // 动画光标会不断换句柄：超限时仅淘汰最久未用的一条（LRU），不整表清空导致尖峰。
+    if cache.len() >= 128 {
+        if let Some(&oldest) = cache.iter().min_by_key(|(_, &(_, t))| t).map(|(k, _)| k) {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, (result, *tick));
     result
 }
 
 /// 鼠标吊坠：窗口铺满光标所在的显示器，只在换屏时移动；页面按光标屏幕坐标自行绘制。
-/// （跟着光标逐帧移窗会因移窗与重绘不同步而抖动。）
-/// 吊坠窗口在 setup 里设为永久鼠标穿透，不参与像素命中判定。
-/// 隐藏时清空记录，重新显示后第一帧立即就位。
+/// 返回吊坠窗口当前是否可见，供轮询线程决定空闲退避。
 #[cfg(windows)]
 fn follow_pendant(
     app: &tauri::AppHandle,
     handles: &mut std::collections::HashMap<&'static str, isize>,
     last: &mut Option<(i32, i32)>,
-    tails: &mut std::collections::HashMap<isize, (i32, i32)>,
+    tails: &mut std::collections::HashMap<isize, ((i32, i32), u64)>,
+    tail_tick: &mut u64,
     pt: windows_sys::Win32::Foundation::POINT,
-) {
+) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
@@ -871,24 +1025,24 @@ fn follow_pendant(
     let hwnd = match handles.get("pendant") {
         Some(&h) => h,
         None => {
-            let Some(win) = app.get_webview_window("pendant") else { return };
-            let Ok(h) = win.hwnd() else { return };
+            let Some(win) = app.get_webview_window("pendant") else { return false };
+            let Ok(h) = win.hwnd() else { return false };
             handles.insert("pendant", h.0 as isize);
             h.0 as isize
         }
     };
     if unsafe { IsWindowVisible(hwnd as _) } == 0 {
         *last = None;
-        return;
+        return false;
     }
     let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return; }
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return true; }
     let m = info.rcMonitor;
     let (x, y, w, h) = (m.left, m.top, m.right - m.left, m.bottom - m.top);
     let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    if unsafe { GetWindowRect(hwnd as _, &mut r) } == 0 { return; }
+    if unsafe { GetWindowRect(hwnd as _, &mut r) } == 0 { return true; }
     if (r.left, r.top, r.right - r.left, r.bottom - r.top) != (x, y, w, h) {
         unsafe {
             SetWindowPos(hwnd as _, std::ptr::null_mut(), x, y, w, h,
@@ -897,17 +1051,18 @@ fn follow_pendant(
         *last = None; // 换屏后必须重发，页面据新原点复位
     }
     // 绳子挂在光标尾部；与窗口原点一起发出（物理 px），页面据此把人物画回屏幕坐标。
-    let (ox, oy) = cursor_tail_offset(tails);
+    let (ox, oy) = cursor_tail_offset(tails, tail_tick);
     let anchor = (pt.x + ox, pt.y + oy);
     if *last != Some(anchor) {
         *last = Some(anchor);
         let _ = app.emit_to("pendant", "pendant-cursor", json!({ "x": anchor.0, "y": anchor.1, "wx": x, "wy": y }));
     }
+    true
 }
 
-/// 开机自启注册表键（与 Flutter 版一致：reg.exe 实现，零新依赖）。
+/// 开机自启注册表键：直接调用 Win32 Registry API，避免起 `reg.exe` 子进程。
 #[cfg(windows)]
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_VALUE: &str = "AliyaPet";
 
@@ -915,21 +1070,58 @@ const RUN_VALUE: &str = "AliyaPet";
 fn set_auto_start(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        let subkey = to_wide(RUN_SUBKEY);
+        let value_name = to_wide(RUN_VALUE);
+        let mut hkey: HKEY = std::ptr::null_mut();
         if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let status = std::process::Command::new("reg")
-                .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d"])
-                .arg(format!("\"{}\"", exe.display()))
-                .arg("/f")
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err("reg add failed".into());
+            let data = to_wide(&format!("\"{}\"", exe.display()));
+            let open = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    std::ptr::null(),
+                    &mut hkey,
+                    std::ptr::null_mut(),
+                )
+            };
+            if open != ERROR_SUCCESS {
+                return Err(format!("RegCreateKeyExW failed: {open}"));
+            }
+            let set = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * std::mem::size_of::<u16>()) as u32,
+                )
+            };
+            unsafe { RegCloseKey(hkey) };
+            if set != ERROR_SUCCESS {
+                return Err(format!("RegSetValueExW failed: {set}"));
             }
         } else {
-            let _ = std::process::Command::new("reg")
-                .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
-                .status();
+            let open = unsafe {
+                RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+            };
+            if open == ERROR_SUCCESS {
+                let del = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+                unsafe { RegCloseKey(hkey) };
+                if del != ERROR_SUCCESS && del != ERROR_FILE_NOT_FOUND {
+                    return Err(format!("RegDeleteValueW failed: {del}"));
+                }
+            }
         }
     }
     #[cfg(not(windows))]
@@ -941,11 +1133,28 @@ fn set_auto_start(enabled: bool) -> Result<(), String> {
 fn get_auto_start() -> bool {
     #[cfg(windows)]
     {
-        return std::process::Command::new("reg")
-            .args(["query", RUN_KEY, "/v", RUN_VALUE])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        };
+        let subkey = to_wide(RUN_SUBKEY);
+        let value_name = to_wide(RUN_VALUE);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) } != ERROR_SUCCESS {
+            return false;
+        }
+        let exists = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == ERROR_SUCCESS;
+        unsafe { RegCloseKey(hkey) };
+        return exists;
     }
     #[cfg(not(windows))]
     false
@@ -1348,8 +1557,7 @@ fn main() {
             app.manage(TopMenuItem(top.clone()));
             app.manage(GameModeMenuItem(game.clone()));
             app.manage(PinballModeMenuItem(pinball.clone()));
-            app.manage(GameModeHotkey::default());
-            app.manage(PinballModeHotkey::default());
+            app.manage(HotkeyState::default());
             // 先注册默认键；pet 前端加载设置后按用户保存的快捷键替换。
             #[cfg(windows)]
             match spawn_hotkey_thread(app.handle().clone()) {

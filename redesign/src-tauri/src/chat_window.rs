@@ -238,7 +238,9 @@ pub fn begin_pet_bounds(app: &AppHandle, bounds: PetAnchor) {
     if let Ok(mut r) = app.state::<ChatRuntimeState>().lock() {
         r.pending_pet = Some(bounds);
     }
-    position_chat(app, app.state::<ChatAnchorState>().inner());
+    if chat_is_open(app) {
+        position_chat(app, app.state::<ChatAnchorState>().inner());
+    }
 }
 
 /// pet 前端逐帧上报卡片视觉宽（CSS px，按角色当前显示大小折算）：换算布局转给页面，
@@ -252,7 +254,9 @@ pub fn set_chat_layout(app: AppHandle, anchor: State<ChatAnchorState>, width: f6
         .unwrap_or(false);
     if changed {
         let _ = app.emit_to("chat", "chat-layout", layout);
-        position_chat(&app, &anchor);
+        if chat_is_open(&app) {
+            position_chat(&app, &anchor);
+        }
     }
     Ok(())
 }
@@ -261,7 +265,9 @@ pub fn end_pet_bounds(app: &AppHandle) {
     if let Ok(mut r) = app.state::<ChatRuntimeState>().lock() {
         r.pending_pet = None;
     }
-    position_chat(app, app.state::<ChatAnchorState>().inner());
+    if chat_is_open(app) {
+        position_chat(app, app.state::<ChatAnchorState>().inner());
+    }
 }
 
 /// 打开（或聚焦）chat 窗口，并按锚点定位；广播打开状态。
@@ -307,7 +313,7 @@ pub fn sync_chat_anchor(
 ) -> Result<(), String> {
     let changed = LocalPetAnchor { x, y, w, h, revision }
         .store(&mut *anchor.lock().map_err(|error| error.to_string())?)?;
-    if changed { position_chat(&app, &anchor); }
+    if changed && chat_is_open(&app) { position_chat(&app, &anchor); }
     Ok(())
 }
 
@@ -360,12 +366,11 @@ pub fn send_chat_cue(app: AppHandle, cue: serde_json::Value) -> Result<(), Strin
 /// - chat 销毁（关闭/退出）→ 广播关闭状态，pet 前端据此清理表演状态。
 pub fn handle_window_event(app: &AppHandle, label: &str, event: &WindowEvent) {
     match event {
-        WindowEvent::Moved(_) if label == "pet" => {
-            // 局部矩形不变；current_anchor 用当前外窗原点还原屏幕锚点。
-            position_chat(app, app.state::<ChatAnchorState>().inner());
-        }
-        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } if label == "pet" => {
-            position_chat(app, app.state::<ChatAnchorState>().inner());
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } if label == "pet" => {
+            // chat 隐藏时不搬运窗口、不查 DPI/工作区；打开或恢复时由 show_chat/on_pet_shown 一次性就位。
+            if chat_is_open(app) {
+                position_chat(app, app.state::<ChatAnchorState>().inner());
+            }
         }
         WindowEvent::Destroyed if label == "chat" => {
             broadcast_open(app, app.state::<ChatRuntimeState>().inner(), false);
@@ -395,15 +400,23 @@ fn position_chat(app: &AppHandle, anchor: &ChatAnchorState) {
     let (x, y) = chat_position(pet, card_w, w, h, foot, lift, pet_monitor_work_area(app));
     // 无变化不触碰窗口：每次 set_size/set_position 都会触发 webview 重合成，
     // 锚点同步、打开窗口大多带着未变的几何进来。chat 是无边框窗，
-    // outer_size 与 set_size 的物理尺寸一致。
-    let need_size = chat
-        .outer_size()
-        .map(|s| s.width != w as u32 || s.height != h as u32)
-        .unwrap_or(true);
-    let need_pos = chat
-        .outer_position()
-        .map(|p| p.x != x || p.y != y)
-        .unwrap_or(true);
+    // Windows 下一次 GetWindowRect 同时取位置和尺寸，避免两次跨线程包装查询。
+    #[cfg(windows)]
+    let (need_size, need_pos) = chat
+        .hwnd()
+        .ok()
+        .and_then(|hwnd| read_window_rect(hwnd.0 as _).ok())
+        .map(|r| (r.w != w || r.h != h, r.x != x || r.y != y))
+        .unwrap_or((true, true));
+    #[cfg(not(windows))]
+    let (need_size, need_pos) = (
+        chat.outer_size()
+            .map(|s| s.width != w as u32 || s.height != h as u32)
+            .unwrap_or(true),
+        chat.outer_position()
+            .map(|p| p.x != x || p.y != y)
+            .unwrap_or(true),
+    );
     if !need_size && !need_pos { return; }
     // 同一次调用提交大小和位置；先 resize 后 move 会短暂沿旧顶边扩张、遮住角色。
     #[cfg(windows)]

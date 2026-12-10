@@ -55,6 +55,32 @@ import { assetUrl, isEmbed, postToHost } from './embed';
 type TauriWindow = import('@tauri-apps/api/window').Window;
 type ShellAction = { action: string; value?: boolean; name?: string; duration?: number };
 
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** 把 0/1 掩码按 1 bit/格（LSB-first）位打包并编码为 Base64，零外部全局依赖。 */
+export function packHitMaskBitsBase64(cells: Uint8Array): string {
+  const byteLen = (cells.length + 7) >> 3;
+  const bytes = new Uint8Array(byteLen);
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i]) bytes[i >> 3] |= 1 << (i & 7);
+  }
+  let out = '';
+  let i = 0;
+  for (; i + 2 < byteLen; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += BASE64_ALPHABET[(n >> 18) & 63] + BASE64_ALPHABET[(n >> 12) & 63]
+      + BASE64_ALPHABET[(n >> 6) & 63] + BASE64_ALPHABET[n & 63];
+  }
+  if (i < byteLen) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < byteLen ? bytes[i + 1] : 0;
+    const n = (b0 << 16) | (b1 << 8);
+    out += BASE64_ALPHABET[(n >> 18) & 63] + BASE64_ALPHABET[(n >> 12) & 63]
+      + (i + 1 < byteLen ? BASE64_ALPHABET[(n >> 6) & 63] : '=') + '=';
+  }
+  return out;
+}
+
 /**
  * 应用外壳：WebGL 画布、渲染循环（帧率上限）、模型装配与投影、
  * 指针输入接线（右键抚摸 / 左键点击 / 左键拖动窗口）、对话气泡与行为服务。
@@ -78,7 +104,11 @@ export class PetApp {
   private _covered = false;
   private _frameQueued = false;
   private _frameTimerId: ReturnType<typeof setTimeout> | null = null;
+  private _frameRafId: number | null = null;
   private _lastFrameTime = 0;
+  private _cachedCanvasRect: { left: number; top: number; width: number; height: number } | null = null;
+  private _canvasRectDirty = true;
+  private _canvasResizeObserver: ResizeObserver | null = null;
 
   // 逻辑层
   private _reactions = new ReactionLibrary();
@@ -235,6 +265,8 @@ export class PetApp {
   private _hitMaskCanvas: HTMLCanvasElement | null = null;
   private _hitMaskCtx: CanvasRenderingContext2D | null = null;
   private _hitMaskData: Uint8Array = new Uint8Array(0);
+  private _hitMaskScratch: Uint8Array = new Uint8Array(0);
+  private _hitMaskVersion = 0;
   private _hitMaskRows = 0;
   private _hitMaskLastMs = 0;
   private _hitMaskSentMs = 0;
@@ -420,6 +452,15 @@ export class PetApp {
       this._syncWrapWindow();
     }
 
+    // 用 ResizeObserver 缓存画布布局矩形，消除 30–60fps 热循环中每帧多次 getBoundingClientRect 回流。
+    if (typeof ResizeObserver !== 'undefined') {
+      const markDirty = () => { this._canvasRectDirty = true; };
+      this._canvasResizeObserver = new ResizeObserver(markDirty);
+      this._canvasResizeObserver.observe(this._canvas);
+      if (this._canvas.parentElement) this._canvasResizeObserver.observe(this._canvas.parentElement);
+      window.addEventListener('resize', markDirty);
+    }
+
     // 不在 resize 事件里改画布尺寸：设置 canvas.width 会清空缓冲，
     // 若下一帧渲染前被合成器取样就是闪帧。改为渲染帧内同步（见 _frame）。
     this._resizeCanvas();
@@ -442,12 +483,36 @@ export class PetApp {
         this._tauriWindow = null;
       });
 
-    // 鼠标穿透命中表（Windows 壳）：低频把渲染 alpha 缩成占用掩码发给 Rust 命中线程
+    // 鼠标穿透命中表（Windows 壳）：位打包传输剪影，剪影未变的心跳/状态更新 0 字节发送
     if (platform === 'tauri') {
       import('@tauri-apps/api/core')
         .then((m) => {
+          let lastSentVersion = -1;
+          let lastSentCols = 0;
+          let lastSentRows = 0;
           this._hitMaskSend = (args) => {
-            m.invoke('update_hit_mask', args).catch(() => {});
+            const raw = args.data;
+            const version = typeof args.maskVersion === 'number' ? args.maskVersion : -1;
+            const cols = typeof args.cols === 'number' ? args.cols : 0;
+            const rows = typeof args.rows === 'number' ? args.rows : 0;
+            const sameMask = version > 0 && version === lastSentVersion
+              && cols === lastSentCols && rows === lastSentRows;
+            const payload: Record<string, unknown> = { ...args };
+            delete payload.maskVersion;
+            if (sameMask) {
+              delete payload.cols;
+              delete payload.rows;
+              delete payload.data;
+            } else if (raw instanceof Uint8Array) {
+              delete payload.data;
+              payload.dataBits = packHitMaskBitsBase64(raw);
+              if (version > 0) {
+                lastSentVersion = version;
+                lastSentCols = cols;
+                lastSentRows = rows;
+              }
+            }
+            m.invoke('update_hit_mask', payload).catch(() => {});
           };
         })
         .catch(() => {
@@ -1107,6 +1172,7 @@ export class PetApp {
     const joined = key.join(' ');
     if (joined === this._stageKey) return;
     this._stageKey = joined;
+    this._canvasRectDirty = true;
     Object.assign(stage.style, { inset: 'auto', left: key[0], top: key[1], width: key[2], height: key[3] });
   }
 
@@ -2872,10 +2938,22 @@ export class PetApp {
     return this._model;
   }
 
-  private _resizeCanvas(): void {
+  private _readCanvasRect(forceFresh = false): { left: number; top: number; width: number; height: number } {
+    if (!forceFresh && this._canvasResizeObserver && !this._canvasRectDirty && this._cachedCanvasRect) {
+      return this._cachedCanvasRect;
+    }
+    const r = this._canvas.getBoundingClientRect();
+    if (this._canvasResizeObserver) {
+      this._cachedCanvasRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      this._canvasRectDirty = false;
+      return this._cachedCanvasRect;
+    }
+    return r;
+  }
+
+  private _resizeCanvas(rect = this._readCanvasRect()): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this._dpr = dpr;
-    const rect = this._canvas.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width * dpr));
     const h = Math.max(1, Math.round(rect.height * dpr));
     if (this._canvas.width !== w || this._canvas.height !== h) {
@@ -2936,11 +3014,7 @@ export class PetApp {
     else this._behavior?.start();
     this._syncBackgroundMotion();
     if (paused) {
-      if (this._frameTimerId != null) {
-        clearTimeout(this._frameTimerId);
-        this._frameTimerId = null;
-        this._frameQueued = false;
-      }
+      this._cancelScheduledFrame();
       this._chat?.stop();
       if (this._pinball?.active) {
         if (this._wrapWindow) this._persistWrapOrigin();
@@ -2969,6 +3043,7 @@ export class PetApp {
       const covered = event === 'covered';
       if (this._covered === covered) return;
       this._covered = covered;
+      if (covered) this._cancelScheduledFrame();
       this._syncBackgroundMotion();
       // 设置页（另一 WebView）可能已退出登录：回到主界面时对齐聊天的连接状态。
       if (!covered) {
@@ -2987,6 +3062,7 @@ export class PetApp {
       this.setPaused(false);
       this._reloadAfterContextLoss();
     } else if (event === 'display-changed' && this._wrapWindow) {
+      this._canvasRectDirty = true;
       this._applyWindowSettingsAndroid(this._settings, false, true);
     }
   }
@@ -3176,6 +3252,18 @@ export class PetApp {
    * 帧率上限低于屏幕刷新率时先用定时器睡到下一帧前，再用 rAF 对齐垂直同步：
    * 不睡的话 144Hz 屏每秒唤醒 144 次、只有 30 次真正渲染，空转的唤醒同样牵动 GPU 进程。
    */
+  private _cancelScheduledFrame(): void {
+    if (this._frameTimerId != null) {
+      clearTimeout(this._frameTimerId);
+      this._frameTimerId = null;
+    }
+    if (this._frameRafId != null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._frameRafId);
+      this._frameRafId = null;
+    }
+    this._frameQueued = false;
+  }
+
   private _scheduleFrame(): void {
     if (this._frameQueued) return;
     this._frameQueued = true;
@@ -3186,7 +3274,11 @@ export class PetApp {
     const due = interval <= 0 || wait > 1;
     const run = () => {
       this._frameTimerId = null;
-      requestAnimationFrame((t) => { this._frameQueued = false; this._frame(t, due); });
+      this._frameRafId = requestAnimationFrame((t) => {
+        this._frameRafId = null;
+        this._frameQueued = false;
+        this._frame(t, due);
+      });
     };
     if (interval > 0 && wait > 1) this._frameTimerId = setTimeout(run, wait); else run();
   }
@@ -3195,9 +3287,7 @@ export class PetApp {
   private _kickImmediateFrame(): void {
     if (!this._running || this._paused || this._covered) return;
     if (this._frameTimerId != null) {
-      clearTimeout(this._frameTimerId);
-      this._frameTimerId = null;
-      this._frameQueued = false;
+      this._cancelScheduledFrame();
       this._scheduleFrame();
     } else if (!this._frameQueued) {
       this._scheduleFrame();
@@ -3233,17 +3323,18 @@ export class PetApp {
       }
       dt = minInterval / 1000;
     }
-    // 舞台矩形与画布尺寸在渲染帧内同步：重置缓冲后立即重绘，合成器永远拿不到空帧
+    // 舞台矩形与画布尺寸在渲染帧内同步：重置缓冲后立即重绘，合成器永远拿不到空帧。
+    // 整帧共享同一份画布矩形快照（稳态零 getBoundingClientRect，变化时仅读一次），消除写读交替回流。
     if (platform === 'tauri') { this._stepDesktopScale(t); this._layoutStage(); }
-    this._resizeCanvas();
+    const canvasRect = this._readCanvasRect();
+    this._resizeCanvas(canvasRect);
     // 每帧从同一个物理坐标源换算；鼠标静止时窗口移动/镜像/拖动结束也能恢复。
     if (this._globalMouse && this._metricsSynced && !this._wrapWindow) {
-      const rect = this._canvas.getBoundingClientRect();
-      const w = rect.width * this._scaleFactor;
-      const h = rect.height * this._scaleFactor;
+      const w = canvasRect.width * this._scaleFactor;
+      const h = canvasRect.height * this._scaleFactor;
       if (w > 0 && h > 0) this._behavior?.updateLookTarget(
-        (this._globalMouse.x - this._winPhysX - rect.left * this._scaleFactor) / w,
-        (this._globalMouse.y - this._winPhysY - rect.top * this._scaleFactor) / h);
+        (this._globalMouse.x - this._winPhysX - canvasRect.left * this._scaleFactor) / w,
+        (this._globalMouse.y - this._winPhysY - canvasRect.top * this._scaleFactor) / h);
     }
     this._update(dt);
     if (platform === 'tauri') this._reportChatLayout();
@@ -3251,10 +3342,10 @@ export class PetApp {
     if (this._wrapWindow) this._syncWrapWindow();
     this._render();
     if (!this._readyReported) this._checkFirstFrameShown();
-    this._positionBubble();
-    this._positionChatLauncher();
+    this._positionBubble(canvasRect);
+    this._positionChatLauncher(canvasRect);
     // 壳命中层：低频上报像素占用掩码（透明区域触摸穿透）
-    this._maybeSendHitMask();
+    this._maybeSendHitMask(canvasRect);
 
     this._scheduleFrame();
   }
@@ -3304,7 +3395,7 @@ export class PetApp {
    * 字号与宽度随人物显示大小等比（bubbleFontFor），气泡整体随字号缩放（pet.css 以 em 计）；
    * 气泡可超出人物宽度，只钳在可用区域（外窗或屏幕）内。
    */
-  private _positionBubble(): void {
+  private _positionBubble(rect = this._readCanvasRect()): void {
     const bubble = this._bubble;
     // 回复面板弹出时台词立即让位（淡出），不与回复卡叠在一起。
     if (bubble?.isActive && this._chatView?.panelVisible) bubble.cancel();
@@ -3315,7 +3406,6 @@ export class PetApp {
     }
     const b = this._model?.getDynamicBounds();
     if (!b) { this._androidBubble?.hide(); return; }
-    const rect = this._canvas.getBoundingClientRect();
     const t = this._modelViewportTransform();
     // 头顶 = 实际渲染变换下的包围盒顶边（含缩放补间与动作），画布内 CSS 坐标。
     const headY = (t.originY - b.maxY * t.scale) / this._dpr;
@@ -3362,13 +3452,13 @@ export class PetApp {
    * 按钮离脚越远。大小随缩放档位等比（--launcher-k，夹 0.7–1.6），
    * 与 chat 窗宽 = 模型宽 × 1.18 同一套「UI 随模型缩放」语言。
    */
-  private _positionChatLauncher(): void {
+  private _positionChatLauncher(canvasRect?: { left: number; top: number; width: number; height: number }): void {
     const launcher = this._chatLauncher;
     if (!launcher || launcher.hidden || this._wrapWindow) return;
     const b = this._model?.getStaticBounds();
     if (!b) return;
     // 入口钉在当前显示比例的舞台脚底与中线（缩放补间期间随角色连续变化）。
-    const rect = this._deskCapacityReady ? this._shownStageRectCss() : this._canvas.getBoundingClientRect();
+    const rect = this._deskCapacityReady ? this._shownStageRectCss() : (canvasRect ?? this._readCanvasRect());
     if (!rect.height) return;
     const s = rect.height / PetApp._renderMarginRatio / (this._model?.boundsH ?? 1);
     const feetCss = rect.top + rect.height / 2 - b.minY * s;
@@ -3720,7 +3810,7 @@ export class PetApp {
   // ---------- 鼠标穿透命中掩码（Windows 壳） ----------
 
   /** 把渲染 alpha 缩成占用掩码发给壳命中层（变化才发，~8Hz）。 */
-  private _maybeSendHitMask(): void {
+  private _maybeSendHitMask(canvasRect?: { left: number; top: number; width: number; height: number }): void {
     const androidWrap = platform === 'android' && this._wrapWindow;
     if (!this._hitMaskSend && !androidWrap) return;
     if (!this._model?.isReady()) return;
@@ -3743,14 +3833,14 @@ export class PetApp {
 
     // Windows 携带区域矩形，只采样舞台 ∪ 聊天入口 ∪ 提示，避免大外窗降低精度。
     // Android 桥只传网格、不传区域矩形，因此必须按整窗采样，不能把局部剪影拉满外窗。
-    const canvasRect = this._canvas.getBoundingClientRect();
+    const rect = canvasRect ?? this._readCanvasRect();
     const extra = [
       ...(this._chatView?.hitRects() ?? (this._chatLauncher && !this._chatLauncher.hidden ? [this._chatLauncher.getBoundingClientRect()] : [])),
       ...(this._shellSyncNotice ? [this._shellSyncNotice.getBoundingClientRect()] : []),
     ];
     const region = androidWrap
       ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
-      : PetApp._clipRect(PetApp._unionRect([canvasRect, ...extra]), window.innerWidth, window.innerHeight);
+      : PetApp._clipRect(PetApp._unionRect([rect, ...extra]), window.innerWidth, window.innerHeight);
     this._hitMaskRect = region;
     const nextGeometry = this._hitMaskGeometryKey();
     const cols = PetApp._hitMaskCols;
@@ -3777,12 +3867,12 @@ export class PetApp {
     const sx = cols / Math.max(1, region.width);
     const sy = rows / Math.max(1, region.height);
     ctx.save();
-    ctx.translate((canvasRect.left - region.left) * sx, (canvasRect.top - region.top) * sy);
+    ctx.translate((rect.left - region.left) * sx, (rect.top - region.top) * sy);
     if (this._settings.mirror) {
-      ctx.translate(canvasRect.width * sx, 0);
+      ctx.translate(rect.width * sx, 0);
       ctx.scale(-1, 1);
     }
-    ctx.drawImage(this._canvas, 0, 0, canvasRect.width * sx, canvasRect.height * sy);
+    ctx.drawImage(this._canvas, 0, 0, rect.width * sx, rect.height * sy);
     ctx.restore();
     // 对话面板、输入框、聊天按钮可点击；其余透明区域继续穿透。
     ctx.fillStyle = '#fff';
@@ -3791,27 +3881,45 @@ export class PetApp {
         Math.ceil(r.width * sx) + 1, Math.ceil(r.height * sy) + 1);
     }
     const img = ctx.getImageData(0, 0, cols, rows).data;
-    const data = new Uint8Array(cols * rows);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = img[i * 4 + 3] > PetApp._hitMaskAlphaThreshold ? 1 : 0;
+    const total = cols * rows;
+    // 双缓冲复用 Uint8Array，避免每次采样分配新数组与闭包比较。
+    let scratch = this._hitMaskScratch;
+    if (!scratch || scratch.length !== total) scratch = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      scratch[i] = img[i * 4 + 3] > PetApp._hitMaskAlphaThreshold ? 1 : 0;
+    }
+    let samePixels = rows === this._hitMaskRows && this._hitMaskData.length === total;
+    if (samePixels) {
+      for (let i = 0; i < total; i++) {
+        if (scratch[i] !== this._hitMaskData[i]) {
+          samePixels = false;
+          break;
+        }
+      }
     }
     if (
       interacting === this._hitMaskInteracting &&
-      data.length === this._hitMaskData.length &&
-      rows === this._hitMaskRows &&
-      data.every((v, i) => v === this._hitMaskData[i]) &&
+      samePixels &&
       nextGeometry === this._hitMaskGeometry &&
       (androidWrap || now - this._hitMaskSentMs < 1000)
     ) {
+      this._hitMaskScratch = scratch;
       return; // Windows 仍需在原生 1.5s TTL 前刷新；相同剪影不能吞掉几何变化。
     }
-    this._hitMaskData = data;
+    if (!samePixels) {
+      const prev = this._hitMaskData;
+      this._hitMaskData = scratch;
+      this._hitMaskScratch = prev;
+      this._hitMaskVersion = (this._hitMaskVersion ?? 0) + 1;
+    } else {
+      this._hitMaskScratch = scratch;
+    }
     this._hitMaskRows = rows;
     this._hitMaskInteracting = interacting;
     this._hitMaskGeometry = nextGeometry;
     if (androidWrap) {
       // Android 悬浮窗：API 33+ 在输入分发前按整窗掩码裁剪可触摸区域。
-      androidShell()?.setHitMask(cols, rows, data.join(''));
+      androidShell()?.setHitMask(cols, rows, this._hitMaskData.join(''));
       return;
     }
     this._publishHitMask();
@@ -3866,7 +3974,8 @@ export class PetApp {
     this._hitMaskSend({
       cols: PetApp._hitMaskCols,
       rows: this._hitMaskRows,
-      data: Array.from(this._hitMaskData),
+      data: this._hitMaskData,
+      maskVersion: this._hitMaskVersion ?? 0,
       interacting: this._hitMaskInteracting,
       // 与真实 Alpha 掩码共用通信；完全穿透仅放行聊天按钮，不放行人物。
       launcherRect: this._chatLauncherRect(),

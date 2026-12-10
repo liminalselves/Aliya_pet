@@ -157,6 +157,18 @@ test('正则显示规则：按角色与 hide 效果过滤、按数组顺序串�
   assert.equal(applyDisplayRules(text, rules, 'assistant'), '你好机密ai可见');
   assert.equal(applyDisplayRules(text, rules, 'user'), '[内心独白]你好ai可见第二层');
   assert.equal(applyDisplayRules(undefined, rules, 'assistant'), '');
+  // 灾难性回溯嵌套量词与超长规则应被拒绝，不能阻塞主线程
+  const dangerous = normalizeRegexRules([
+    { id: 'redos1', pattern: '(a+)+$', targets: ['assistant'], effects: ['hide'] },
+    { id: 'redos2', pattern: '(.*)*x', targets: ['assistant'], effects: ['hide'] },
+    { id: 'toolong', pattern: 'a'.repeat(600), targets: ['assistant'], effects: ['hide'] },
+  ]);
+  assert.equal(dangerous.length, 0);
+  const redosInput = 'a'.repeat(40) + '!';
+  assert.equal(
+    applyDisplayRules(redosInput, [{ id: 'raw', pattern: '(a+)+$', targets: ['assistant'], effects: ['hide'] }], 'assistant'),
+    redosInput,
+  );
 });
 
 test('展示分段与 misskey 权威行为一致：代码块/表格/列表/引用/HTML/跨行占位符保持完整', () => {

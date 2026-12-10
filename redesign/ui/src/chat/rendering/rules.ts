@@ -6,17 +6,49 @@
  */
 import type { AgentRegexRule, ChatRole, MskApiCaller } from './types';
 
-/** 与权威端一致：按数组顺序串行替换，flags 固定 'gu'，非法 pattern 静默跳过。 */
+/** 编译后正则缓存：避免每条消息重编多达 64 条 RegExp，并过滤明显会导致灾难性回溯的嵌套量词。 */
+const MAX_PATTERN_LENGTH = 512;
+const REGEX_CACHE_LIMIT = 256;
+const compiledRegexCache = new Map<string, RegExp | null>();
+
+/** 粗筛明显嵌套量词（如 (a+)+ / (.*)* / (.+){2,}），防止服务端恶意或错误规则冻死主线程。 */
+function isUnsafeNestedQuantifier(pattern: string): boolean {
+  if (pattern.length > MAX_PATTERN_LENGTH) return true;
+  // 检测括号组内含重复量词且紧跟外层重复量词的典型灾难回溯形态
+  return /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/.test(pattern);
+}
+
+function getCompiledRegex(pattern: string): RegExp | null {
+  if (compiledRegexCache.has(pattern)) {
+    return compiledRegexCache.get(pattern) ?? null;
+  }
+  let compiled: RegExp | null = null;
+  if (!isUnsafeNestedQuantifier(pattern)) {
+    try {
+      compiled = new RegExp(pattern, 'gu');
+    } catch {
+      compiled = null;
+    }
+  }
+  if (compiledRegexCache.size >= REGEX_CACHE_LIMIT) {
+    const oldest = compiledRegexCache.keys().next().value;
+    if (oldest !== undefined) compiledRegexCache.delete(oldest);
+  }
+  compiledRegexCache.set(pattern, compiled);
+  return compiled;
+}
+
+/** 与权威端一致：按数组顺序串行替换，flags 固定 'gu'，非法或高危 pattern 静默跳过。 */
 export function applyDisplayRules(content: string, rules: ReadonlyArray<AgentRegexRule> | undefined, role: ChatRole): string {
   let result = content ?? '';
+  if (!result) return result;
   for (const rule of rules ?? []) {
     if (!rule || typeof rule.pattern !== 'string' || rule.pattern === '') continue;
     if (!rule.targets?.includes(role) || !rule.effects?.includes('hide')) continue;
-    try {
-      result = result.replace(new RegExp(rule.pattern, 'gu'), '');
-    } catch {
-      // 非法规则在客户端同样忽略。
-    }
+    const re = getCompiledRegex(rule.pattern);
+    if (!re) continue;
+    re.lastIndex = 0;
+    result = result.replace(re, '');
   }
   return result;
 }
@@ -36,11 +68,7 @@ export function normalizeRegexRules(raw: unknown): AgentRegexRule[] {
     const targets = pickStrings(value.targets).filter(v => v === 'user' || v === 'assistant');
     const effects = pickStrings(value.effects).filter(v => v === 'hide' || v === 'aiInvisible');
     if (targets.length === 0 || effects.length === 0) continue;
-    try {
-      new RegExp(value.pattern, 'gu');
-    } catch {
-      continue;
-    }
+    if (!getCompiledRegex(value.pattern)) continue;
     out.push({ id: value.id, pattern: value.pattern, targets, effects });
     if (out.length >= 64) break;
   }

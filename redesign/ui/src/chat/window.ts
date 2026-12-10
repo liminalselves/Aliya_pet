@@ -101,6 +101,31 @@ if (platform === 'tauri') {
  * 面板显隐/伸缩由 ResizeObserver 即时触发，另以 500ms 轮询兜底窗口移动与 DPI 变化；几何未变不发送。
  * 窗口隐藏时轮询跳过（每次都要两次跨进程窗口查询），重新打开时由 chat-layout/ResizeObserver 补报。
  */
+const CHAT_MASK_B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function packMaskBitsBase64(cells: Uint8Array): string {
+  const byteLen = (cells.length + 7) >> 3;
+  const bytes = new Uint8Array(byteLen);
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i]) bytes[i >> 3] |= 1 << (i & 7);
+  }
+  let out = '';
+  let i = 0;
+  for (; i + 2 < byteLen; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += CHAT_MASK_B64[(n >> 18) & 63] + CHAT_MASK_B64[(n >> 12) & 63]
+      + CHAT_MASK_B64[(n >> 6) & 63] + CHAT_MASK_B64[n & 63];
+  }
+  if (i < byteLen) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < byteLen ? bytes[i + 1] : 0;
+    const n = (b0 << 16) | (b1 << 8);
+    out += CHAT_MASK_B64[(n >> 18) & 63] + CHAT_MASK_B64[(n >> 12) & 63]
+      + (i + 1 < byteLen ? CHAT_MASK_B64[(n >> 6) & 63] : '=') + '=';
+  }
+  return out;
+}
+
 function startHitMaskRelay(isOpen: () => boolean): () => void {
   const COLS = 64;
   let lastKey = '';
@@ -132,7 +157,7 @@ function startHitMaskRelay(isOpen: () => boolean): () => void {
     }
     const { invoke: call } = await import('@tauri-apps/api/core');
     await call('update_hit_mask', {
-      label: 'chat', cols: COLS, rows, data: Array.from(data),
+      label: 'chat', cols: COLS, rows, dataBits: packMaskBitsBase64(data),
       interacting: false, sticky: true,
       winX: pos.x, winY: pos.y,
       winW: size.width, winH: size.height,

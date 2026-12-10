@@ -831,3 +831,86 @@ test('抚摸触觉震动：轻点不震，识别后按往返与滑动节律震�
 
   s.onPointerUp(ctx(idleX));
 });
+
+test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓存按预期生效', () => {
+  const { PetApp, packHitMaskBitsBase64 } = load('pet-app', {
+    './settings': load('settings'),
+    './platform': { platform: 'tauri', isTouchDevice: false, androidShell: () => null },
+  }, {
+    performance: { now: () => 100 },
+    window: { innerWidth: 800, innerHeight: 800 },
+  });
+
+  // 1) 位打包 Base64 与 Rust 端解码测试向量严格对齐
+  assert.equal(packHitMaskBitsBase64(new Uint8Array([0, 1, 0, 1, 1, 0, 0, 1])), 'mg==');
+  assert.equal(packHitMaskBitsBase64(new Uint8Array(0)), '');
+  // 24 位（3 字节无填充）：[1,0,0,0,0,0,0,0, 0,1,0,0,0,0,0,0, 1,1,0,0,0,0,0,0] -> 0x01, 0x02, 0x03 -> AQID
+  const bits24 = new Uint8Array(24);
+  bits24[0] = 1; bits24[9] = 1; bits24[16] = 1; bits24[17] = 1;
+  assert.equal(packHitMaskBitsBase64(bits24), 'AQID');
+
+  // 2) 静止心跳复用双缓冲且不递增 maskVersion；剪影变动时递增 maskVersion
+  const h = harness({ platform: 'tauri' });
+  const pixels = new Uint8ClampedArray(96 * 96 * 4).fill(255);
+  Object.assign(h.app, {
+    _model: { isReady: () => true },
+    _hitMaskCanvas: { width: 96, height: 96 },
+    _hitMaskCtx: {
+      clearRect() {}, save() {}, translate() {}, scale() {}, drawImage() {}, restore() {}, fillRect() {},
+      getImageData: () => ({ data: pixels }),
+    },
+    _chatView: { hitRects: () => [] },
+  });
+  h.setTime(200); h.app._maybeSendHitMask();
+  const v1 = h.masks.at(-1).maskVersion;
+  h.setTime(1400); h.app._maybeSendHitMask();
+  assert.equal(h.masks.at(-1).maskVersion, v1, '静止 1s TTL 心跳不递增 maskVersion（走 0 字节通道）');
+  pixels[3] = 0;
+  h.setTime(1700); h.app._maybeSendHitMask();
+  assert.equal(h.masks.at(-1).maskVersion, v1 + 1, '剪影变动时递增 maskVersion 触发位打包重传');
+
+  // 3) 暂停/覆盖时同时取消已挂起的 requestAnimationFrame
+  const cancelledRafs = [];
+  let nextRaf = 1;
+  const { PetApp: RafPetApp } = load('pet-app', {
+    './settings': load('settings'),
+    './platform': { platform: 'android', isTouchDevice: true, androidShell: () => null },
+  }, {
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => nextRaf++,
+    cancelAnimationFrame: id => cancelledRafs.push(id),
+    window: { innerWidth: 400, innerHeight: 800 },
+  });
+  const rafApp = Object.create(RafPetApp.prototype);
+  Object.assign(rafApp, {
+    _running: true, _paused: false, _covered: false, _frameQueued: false,
+    _frameTimerId: null, _frameRafId: null, _lastFrameTime: 0, _fpsCap: 60,
+    _pinball: { bouncing: true }, _settings: { batterySaver: false },
+    _syncBackgroundMotion() {}, _cancelPinball() {}, _hidePinballCatchHud() {},
+    _cancelInteraction() {}, _resetDragState() {},
+  });
+  rafApp._scheduleFrame();
+  assert.equal(rafApp._frameRafId, 1);
+  rafApp.setPaused(true);
+  assert.deepEqual(cancelledRafs, [1], 'setPaused(true) 必须取消挂起的 rAF');
+  assert.equal(rafApp._frameRafId, null);
+  assert.equal(rafApp._frameQueued, false);
+
+  // 4) 有 ResizeObserver 时 _readCanvasRect 稳态零回流，标脏后再重读
+  let rectReads = 0;
+  const rectApp = Object.create(PetApp.prototype);
+  Object.assign(rectApp, {
+    _canvas: { getBoundingClientRect: () => ({ left: 10, top: 20, width: 300 + ++rectReads, height: 400 }) },
+    _canvasResizeObserver: { observe() {} },
+    _cachedCanvasRect: null,
+    _canvasRectDirty: true,
+  });
+  const r1 = rectApp._readCanvasRect();
+  const r2 = rectApp._readCanvasRect();
+  assert.equal(rectReads, 1, '稳态复用缓存矩形，不重复调用 getBoundingClientRect');
+  assert.deepEqual(r1, r2);
+  rectApp._canvasRectDirty = true;
+  const r3 = rectApp._readCanvasRect();
+  assert.equal(rectReads, 2, '标脏后重新读取最新几何');
+  assert.notEqual(r3.width, r1.width);
+});

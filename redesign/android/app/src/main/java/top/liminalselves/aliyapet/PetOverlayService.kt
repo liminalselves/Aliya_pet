@@ -79,6 +79,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         get() = getSystemService(WINDOW_SERVICE) as WindowManager
     private val density: Float
         get() = resources.displayMetrics.density
+    private val appIconLarge: Bitmap by lazy { appIconBitmap() }
 
     // ---------- 原生拖动 ----------
     /** 拖动进行中：窗口由壳搬运，前端 setWindowRect 一律忽略。 */
@@ -227,13 +228,15 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
 
     override fun onCreate() {
         super.onCreate()
+        // 通过 startForegroundService 启动的服务在 Android 8+ 必须先调用 startForeground，
+        // 即使条件不满足准备立即 stopSelf，否则会触发 ForegroundServiceDidNotStartInTimeException 崩溃。
+        createChannel()
+        startForeground(NOTIF_ID, buildNotification())
         // 无悬浮窗权限直接退出：addView 会抛异常把服务打挂（BootReceiver 自启路径也会走到这里）
         if (!Settings.canDrawOverlays(this) || MainActivity.isForeground || MainActivity.exitRequested) {
             stopSelf()
             return
         }
-        createChannel()
-        startForeground(NOTIF_ID, buildNotification())
 
         val screenW = screenPhysical().first
         val screenH = screenPhysical().second
@@ -403,7 +406,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             .setSmallIcon(R.drawable.ic_notification)
             // 展开态（以及部分 OEM 的折叠态）显示应用图标，和桌面图标保持一致；
             // 小图标仍用单色字形，交给系统着色是 Android 的既定画法。
-            .setLargeIcon(appIconBitmap())
+            .setLargeIcon(appIconLarge)
             .setContentTitle(getString(R.string.overlay_notif_title))
             .setContentText(getString(R.string.overlay_notif_text))
             .setContentIntent(contentPi)
@@ -527,7 +530,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
                             if (emitDtMs >= 32L) {
                                 val emitDtSec = (emitDtMs / 1000f).coerceAtMost(0.1f)
                                 dragLastVelocityEmitMs = ev.eventTime
-                                evalJs("window.__pet?.onNativeDragMove?.(${dragVelocity.vxCss}, ${dragVelocity.vyCss}, $emitDtSec);")
+                                evalJs("window.__pet?.onNativeDragMove?.(${jsNum(dragVelocity.vxCss)}, ${jsNum(dragVelocity.vyCss)}, ${jsNum(emitDtSec)});")
                             }
                             // 全域停靠：窗口可整个拖出屏幕（用户明确要求）；
                             // 钳到「完全出屏」域仅防 WM 参数溢出，找回走设置页重置位置
@@ -586,7 +589,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
                         }
                         val (releaseVx, releaseVy) = dragVelocity.releaseVelocity(ev.eventTime, cancelled)
                         val maxSpeed = dragVelocity.maxSpeedCss
-                        evalJs("window.AndroidShell?.ackNativeDragEnd?.($pinballDragEpoch); window.__pet?.onNativeDragEnd($dxCss, $dyCss, $maxSpeed, $cancelled, $upXCss, $upYCss, $releaseVx, $releaseVy);")
+                        evalJs("window.AndroidShell?.ackNativeDragEnd?.($pinballDragEpoch); window.__pet?.onNativeDragEnd(${jsNum(dxCss)}, ${jsNum(dyCss)}, ${jsNum(maxSpeed)}, $cancelled, ${jsNum(upXCss)}, ${jsNum(upYCss)}, ${jsNum(releaseVx)}, ${jsNum(releaseVy)});")
                         true
                     } else {
                         false
@@ -599,7 +602,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
                         lastOutsideTouchMs = now
                         val xCss = ev.rawX / density
                         val yCss = ev.rawY / density
-                        evalJs("window.__pet && window.__pet.onOutsideTouch && window.__pet.onOutsideTouch($xCss, $yCss);")
+                        evalJs("window.__pet && window.__pet.onOutsideTouch && window.__pet.onOutsideTouch(${jsNum(xCss)}, ${jsNum(yCss)});")
                     }
                     false
                 }
@@ -634,7 +637,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         nativeDragging = true
         val downXCss = dragDownLocalX / density.coerceAtLeast(1f)
         val downYCss = dragDownLocalY / density.coerceAtLeast(1f)
-        evalJs("window.__pet && window.__pet.onNativeDragStart && window.__pet.onNativeDragStart($downXCss, $downYCss);")
+        evalJs("window.__pet && window.__pet.onNativeDragStart && window.__pet.onNativeDragStart(${jsNum(downXCss)}, ${jsNum(downYCss)});")
     }
 
     /** 事件坐标（窗口内物理 px）是否落在角色透明像素上。无掩码时保守视为不透明。 */
@@ -660,6 +663,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         val width = if (web.width > 0) web.width else params.width
         val height = if (web.height > 0) web.height else params.height
         if (!displaySettings.ignoresTouch && mask != null && width > 0 && height > 0) {
+            val rect = Rect()
             for (row in 0 until mask.rows) {
                 val top = row * height / mask.rows
                 val bottom = ((row + 1) * height + mask.rows - 1) / mask.rows
@@ -673,7 +677,8 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
                     while (col < mask.cols && mask.data[row * mask.cols + col].toInt() != 0) col++
                     val left = start * width / mask.cols
                     val right = (col * width + mask.cols - 1) / mask.cols
-                    region.op(Rect(left, top, right, bottom), Region.Op.UNION)
+                    rect.set(left, top, right, bottom)
+                    region.op(rect, Region.Op.UNION)
                 }
             }
         }
@@ -970,14 +975,19 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         snapAnimator = null
         animator.cancel()
         if (notify) {
-            evalJs("window.__pet && window.__pet.onNativeSnapInterrupted && window.__pet.onNativeSnapInterrupted(${params.x / density}, ${params.y / density});")
+            evalJs("window.__pet && window.__pet.onNativeSnapInterrupted && window.__pet.onNativeSnapInterrupted(${jsNum(params.x / density)}, ${jsNum(params.y / density)});")
         }
     }
 
     /** 前端上报像素占用掩码（0/1 字符串，cols×rows 覆盖整个窗口）。 */
     override fun setHitMask(cols: Int, rows: Int, data: String) {
         if (cols <= 0 || rows <= 0 || data.length != cols * rows) return
-        val mask = HitMask(cols, rows, ByteArray(data.length) { if (data[it] == '1') 1 else 0 })
+        val bytes = ByteArray(data.length) { if (data[it] == '1') 1 else 0 }
+        val prev = hitMask
+        if (prev != null && prev.cols == cols && prev.rows == rows && prev.data.contentEquals(bytes)) {
+            return
+        }
+        val mask = HitMask(cols, rows, bytes)
         hitMask = mask
         if (Build.VERSION.SDK_INT >= 33 && ::web.isInitialized) {
             web.post {
@@ -1074,6 +1084,8 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             Pair(dm.widthPixels, dm.heightPixels)
         }
     }
+
+    private fun jsNum(v: Float): Float = if (v.isFinite()) v else 0f
 
     private fun evalShellEvent(event: String) {
         web.evaluateJavascript(
