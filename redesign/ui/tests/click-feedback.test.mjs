@@ -832,7 +832,7 @@ test('抚摸触觉震动：轻点不震，识别后按往返与滑动节律震�
   s.onPointerUp(ctx(idleX));
 });
 
-test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓存按预期生效', () => {
+test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓存按预期生效', async () => {
   const { PetApp, packHitMaskBitsBase64 } = load('pet-app', {
     './settings': load('settings'),
     './platform': { platform: 'tauri', isTouchDevice: false, androidShell: () => null },
@@ -913,4 +913,50 @@ test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓�
   const r3 = rectApp._readCanvasRect();
   assert.equal(rectReads, 2, '标脏后重新读取最新几何');
   assert.notEqual(r3.width, r1.width);
+
+  // 5) 有 ResizeObserver 时 _readChatLauncherNorm 稳态零回流，标脏后再重读
+  let launcherReads = 0;
+  const launcherApp = Object.create(PetApp.prototype);
+  Object.assign(launcherApp, {
+    _chatLauncher: {
+      hidden: false,
+      getBoundingClientRect: () => ({ left: 100 + ++launcherReads, top: 600, width: 80, height: 30 }),
+    },
+    _canvasResizeObserver: { observe() {} },
+    _launcherRectDirty: true,
+    _cachedLauncherBox: null,
+    _cachedLauncherNorm: null,
+    _cachedLauncherViewW: 0,
+    _cachedLauncherViewH: 0,
+    _cachedLauncherHidden: true,
+  });
+  const l1 = launcherApp._readChatLauncherNorm();
+  const l2 = launcherApp._readChatLauncherNorm();
+  assert.equal(launcherReads, 1, '聊天入口稳态复用缓存，不触发每帧 getBoundingClientRect');
+  assert.deepEqual(l1, l2);
+  launcherApp._launcherRectDirty = true;
+  const l3 = launcherApp._readChatLauncherNorm();
+  assert.equal(launcherReads, 2, '聊天入口标脏后刷新几何');
+  assert.notEqual(l3[0], l1[0]);
+
+  // 6) createTauriHitMaskSender 单次 invoke 失败时重置版本缓存，下次心跳重传完整 dataBits
+  const { createTauriHitMaskSender } = load('pet/hit-mask-controller', {}, { Uint8Array });
+  const sentPayloads = [];
+  let shouldFail = true;
+  const sender = createTauriHitMaskSender(async (_cmd, args) => {
+    sentPayloads.push(args);
+    if (shouldFail) {
+      shouldFail = false;
+      throw new Error('ipc failed');
+    }
+  });
+  const sampleMask = new Uint8Array([0, 1, 1, 0, 1, 0, 0, 1]);
+  sender({ cols: 4, rows: 2, data: sampleMask, maskVersion: 1, interacting: false });
+  await new Promise(resolve => setImmediate(resolve));
+  sender({ cols: 4, rows: 2, data: sampleMask, maskVersion: 1, interacting: false });
+  await new Promise(resolve => setImmediate(resolve));
+  sender({ cols: 4, rows: 2, data: sampleMask, maskVersion: 1, interacting: false });
+  assert.equal(typeof sentPayloads[0].dataBits, 'string');
+  assert.equal(typeof sentPayloads[1].dataBits, 'string', '首次失败后下次心跳必须补传完整 dataBits');
+  assert.equal(sentPayloads[2].dataBits, undefined, '成功后再发同版本才走 0 字节心跳');
 });

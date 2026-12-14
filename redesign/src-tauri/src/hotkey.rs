@@ -222,6 +222,14 @@ fn sync_hotkey_menu_label(app: &tauri::AppHandle, hotkey_id: i32, label: &str) {
     }
 }
 
+fn settle_failed_hotkey_rollback(current: &mut String, restore_succeeded: bool) -> bool {
+    if !restore_succeeded {
+        current.clear();
+        return true;
+    }
+    false
+}
+
 fn apply_hotkey_locked(
     app: &tauri::AppHandle,
     cfg: &mut HotkeyConfig,
@@ -255,11 +263,17 @@ fn apply_hotkey_locked(
         let thread = app.try_state::<HotkeyThread>().ok_or("快捷键线程未启动")?;
         if let Err(error) = register_hotkey(&thread, hotkey_id, parsed.as_ref().map(|p| (p.0, p.1)))
         {
-            // 恢复原快捷键，失败的改动不让旧键也失效。
+            // 恢复原快捷键，失败的改动不让旧键也失效；若恢复也失败则清空内存态并同步托盘文案。
             let old = (!current.is_empty())
                 .then(|| parse_hotkey(current).ok())
                 .flatten();
-            let _ = register_hotkey(&thread, hotkey_id, old.map(|p| (p.0, p.1)));
+            let restored = match old {
+                Some(p) => register_hotkey(&thread, hotkey_id, Some((p.0, p.1))).is_ok(),
+                None => true,
+            };
+            if settle_failed_hotkey_rollback(current, restored) {
+                sync_hotkey_menu_label(app, hotkey_id, "");
+            }
             return Err(error);
         }
     }
@@ -413,8 +427,8 @@ pub fn setup_default_hotkeys(
 #[cfg(test)]
 mod tests {
     use super::{
-        hotkey_menu_text, parse_hotkey, plan_hotkey_sync, HotkeySyncStep,
-        DEFAULT_GAME_MODE_HOTKEY, DEFAULT_PINBALL_MODE_HOTKEY,
+        hotkey_menu_text, parse_hotkey, plan_hotkey_sync, settle_failed_hotkey_rollback,
+        HotkeySyncStep, DEFAULT_GAME_MODE_HOTKEY, DEFAULT_PINBALL_MODE_HOTKEY,
     };
 
     #[test]
@@ -471,5 +485,14 @@ mod tests {
         assert!(parse_hotkey("Ctrl+F01").is_err());
         assert!(parse_hotkey("Hyper+G").is_err());
         assert!(parse_hotkey("Ctrl+Space").is_err());
+    }
+
+    #[test]
+    fn failed_rollback_clears_stale_hotkey_state() {
+        let mut current = "Ctrl+Alt+G".to_string();
+        assert!(!settle_failed_hotkey_rollback(&mut current, true));
+        assert_eq!(current, "Ctrl+Alt+G");
+        assert!(settle_failed_hotkey_rollback(&mut current, false));
+        assert!(current.is_empty());
     }
 }

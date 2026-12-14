@@ -14,9 +14,11 @@ serde_json = "1"
 # 应用内更新（downloadAndInstall 走 NSIS passive 安装，见 ui/src/update/）
 tauri-plugin-updater = "2.14.1"
 
-# 透明区域鼠标穿透（GetCursorPos）+ 默认浏览器打开（ShellExecuteW，不走 cmd 元字符解析）
-# + 聊天窗口手动截屏（Gdi）+ 单实例命名事件（Threading，CreateEventW 需 Security）
-# + 游戏模式全局快捷键（RegisterHotKey，KeyboardAndMouse）
+# 透明区域鼠标穿透（GetCursorPos / hit_mask.rs）+ 默认浏览器打开（ShellExecuteW，不走 cmd 元字符解析）
+# + 聊天窗口手动截屏（Gdi）+ 单实例命名事件（Threading + Security / platform.rs）
+# + 全局快捷键（RegisterHotKey / KeyboardAndMouse / hotkey.rs）
+# + 窗口原生显隐动效与禁用 DWM 默认过渡（Dwm / window_anim.rs / chat_window.rs）
+# + 隐藏窗口分层降内存/挂起与工作集修剪（Memory + webview2-com / memory.rs）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Memory", "Win32_Security"] }
 webview2-com = "0.39"

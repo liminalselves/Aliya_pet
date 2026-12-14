@@ -484,9 +484,10 @@ if (platform === 'tauri') {
   try {
     const { listen } = await import('@tauri-apps/api/event');
     await listen<{ target?: string }>('settings-open', (event) => {
-      // 窗口从隐藏挂起态恢复时同步一次最新设置，避免错过挂起期间托盘广播的改动。
+      // 窗口从隐藏态恢复时同步一次最新设置与游戏模式，避免错过隐藏期间广播的改动。
       settings = loadSettings();
       refreshControls();
+      windowSection.refreshGameMode();
       openTarget(event.payload?.target ?? '');
     });
     await listen<{ enabled?: boolean }>('game-mode-changed', (event) => {

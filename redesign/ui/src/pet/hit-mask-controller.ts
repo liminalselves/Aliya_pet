@@ -27,6 +27,7 @@ export interface HitMaskHost {
   getAndroidShell(): AndroidShell | null;
   isPointerInteracting(): boolean;
   readCanvasRect(): BoxRect;
+  readChatLauncherRect?(): [number, number, number, number] | null;
   getExtraHitRects(): BoxRect[];
 
   hitMaskCanvas: HTMLCanvasElement | null;
@@ -72,7 +73,10 @@ export function createTauriHitMaskSender(
         lastSentRows = rows;
       }
     }
-    invoke('update_hit_mask', payload).catch(() => {});
+    invoke('update_hit_mask', payload).catch(() => {
+      // 单次上报失败时清掉版本号缓存，确保后续心跳重传完整剪影而非永久跳过。
+      lastSentVersion = -1;
+    });
   };
 }
 
@@ -85,7 +89,14 @@ export function computeChatLauncherRect(launcher: HTMLElement | null): [number, 
     : null;
 }
 
-export function buildHitMaskGeometryKey(host: HitMaskHost): string {
+function resolveChatLauncherRect(host: HitMaskHost): [number, number, number, number] | null {
+  return host.readChatLauncherRect ? host.readChatLauncherRect() : computeChatLauncherRect(host.chatLauncher);
+}
+
+export function buildHitMaskGeometryKey(
+  host: HitMaskHost,
+  launcherRect: [number, number, number, number] | null = resolveChatLauncherRect(host),
+): string {
   const r = host.hitMaskRect ?? { left: 0, top: 0, width: 0, height: 0 };
   // 启动提示出现/移除也改变可点区域，计入几何键即可立即重采样，不等低频采样周期。
   return [
@@ -99,15 +110,21 @@ export function buildHitMaskGeometryKey(host: HitMaskHost): string {
     r.width,
     r.height,
     host.shellSyncNotice ? 1 : 0,
-    ...(computeChatLauncherRect(host.chatLauncher) ?? []),
+    ...(launcherRect ?? []),
   ].join(':');
 }
 
 /** 只重发缓存掩码，不在输入回调读取/改写渲染缓冲。 */
-export function publishHitMask(host: HitMaskHost): void {
+export function publishHitMask(
+  host: HitMaskHost,
+  precomputedLauncherRect?: [number, number, number, number] | null,
+): void {
   if (host.platform !== 'tauri' || !host.hitMaskSend || !host.hitMaskData.length) return;
+  const launcherRect = precomputedLauncherRect !== undefined
+    ? precomputedLauncherRect
+    : resolveChatLauncherRect(host);
   host.hitMaskInteracting = host.isPointerInteracting();
-  host.hitMaskGeometry = buildHitMaskGeometryKey(host);
+  host.hitMaskGeometry = buildHitMaskGeometryKey(host, launcherRect);
   host.hitMaskSentMs = performance.now();
   const rect = host.hitMaskRect;
   host.hitMaskSend({
@@ -117,7 +134,7 @@ export function publishHitMask(host: HitMaskHost): void {
     maskVersion: host.hitMaskVersion ?? 0,
     interacting: host.hitMaskInteracting,
     // 与真实 Alpha 掩码共用通信；完全穿透仅放行聊天按钮，不放行人物。
-    launcherRect: computeChatLauncherRect(host.chatLauncher),
+    launcherRect,
     winX: host.winPhysX,
     winY: host.winPhysY,
     winW: Math.round(window.innerWidth * host.scaleFactor),
@@ -140,7 +157,8 @@ export function maybeSendHitMask(host: HitMaskHost, canvasRect?: BoxRect): void 
   // 拖动或弹球飞行中窗口几何每帧变化，跳过 GPU→CPU 回读，避免卡顿。
   if (host.skipSampling) return;
   const interacting = host.isPointerInteracting();
-  const geometry = buildHitMaskGeometryKey(host);
+  const launcherRect = resolveChatLauncherRect(host);
+  const geometry = buildHitMaskGeometryKey(host, launcherRect);
   const now = performance.now();
   // 采样要把 WebGL 画布读回 CPU（drawImage+getImageData 会等 GPU 完成本帧）：
   // 互动中 120ms 一次保证跟手，静置时 250ms 一次（待机只有呼吸与动作的细微轮廓变化）。
@@ -162,7 +180,7 @@ export function maybeSendHitMask(host: HitMaskHost, canvasRect?: BoxRect): void 
     ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
     : clipRect(unionRect([rect, ...extra]), window.innerWidth, window.innerHeight);
   host.hitMaskRect = region;
-  const nextGeometry = buildHitMaskGeometryKey(host);
+  const nextGeometry = buildHitMaskGeometryKey(host, launcherRect);
   const cols = host.cols;
   const rows = Math.max(1, Math.round((cols * region.height) / Math.max(1, region.width)));
   if (!host.hitMaskCanvas) {
@@ -234,5 +252,5 @@ export function maybeSendHitMask(host: HitMaskHost, canvasRect?: BoxRect): void 
     host.getAndroidShell()?.setHitMask(cols, rows, host.hitMaskData.join(''));
     return;
   }
-  publishHitMask(host);
+  publishHitMask(host, launcherRect);
 }

@@ -10,7 +10,6 @@ import { LiftPose, liftMatrix } from './lift-pose';
 import {
   PinballPhysics,
   computePinballCatchScore,
-  type PinballBounceEvent,
   type PinballBounds,
   type PinballCatchScore,
 } from './pinball';
@@ -52,10 +51,9 @@ import {
 import { assetUrl, isEmbed, postToHost } from './embed';
 import {
   packHitMaskBitsBase64,
-  unionRect,
-  clipRect,
   isMaskOpaqueAtPoint,
   probeGlCharacterAlpha,
+  type BoxRect,
 } from './pet/hit-mask';
 import {
   snapAxis,
@@ -69,7 +67,6 @@ import {
 } from './pet/geometry';
 import { PinballCatchHud, type PinballHudHost } from './pet/pinball-hud';
 import {
-  buildHitMaskGeometryKey,
   computeChatLauncherRect,
   createTauriHitMaskSender,
   maybeSendHitMask,
@@ -88,10 +85,7 @@ import {
 import {
   cancelPinball,
   capturePinballCatch,
-  computePinballCatchSizeScale,
   computePinballSquashTransform,
-  flushPinballWindowPos,
-  handlePinballBounce,
   startPinballAndroid,
   startPinballDesktop,
   stepPinball,
@@ -99,9 +93,6 @@ import {
   type PinballRuntimeHost,
 } from './pet/pinball-controller';
 import {
-  animateOriginTo,
-  animateSnap,
-  animateWindowToPhys,
   applyDesktopGeometry,
   applyWindowSettingsAndroid,
   onDragFinished,
@@ -118,7 +109,11 @@ import {
   positionDialogueBubble,
   stepDragPhysicsWind,
   type BubblePositionHost,
+  type DragPhysicsWindOpts,
+  type DragPhysicsWindState,
   type LauncherPositionHost,
+  type ModelViewportTransform,
+  type ModelViewportTransformOpts,
 } from './pet/stage-overlay';
 import {
   applyPetDisplay,
@@ -292,9 +287,15 @@ export class PetApp {
   private readonly _lift: LiftPose | undefined = new LiftPose();
   /** 悬挂支点（模型单位）：抓取点；原生拖动没有坐标时取上半身。 */
   private _liftPivot: { x: number; y: number } | null = null;
-  private _dragWindX = 0;
-  private _dragWindY = 0;
-  private _dragWindActive = false;
+  private _dragWindState: DragPhysicsWindState | null = null;
+  private _dragWindOpts: DragPhysicsWindOpts | null = null;
+  private _viewportTransformOpts: ModelViewportTransformOpts | null = null;
+  private _launcherRectDirty = true;
+  private _cachedLauncherBox: BoxRect | null = null;
+  private _cachedLauncherNorm: [number, number, number, number] | null = null;
+  private _cachedLauncherViewW = 0;
+  private _cachedLauncherViewH = 0;
+  private _cachedLauncherHidden = true;
   /** 弹球模式物理（松手后保持原本大小与直立姿态，按重力抛物线弹性反弹）。 */
   private readonly _pinball: PinballPhysics | undefined = new PinballPhysics();
   private _pinballScaleFactor = 1;
@@ -514,9 +515,12 @@ export class PetApp {
       this._syncWrapWindow();
     }
 
-    // 用 ResizeObserver 缓存画布布局矩形，消除 30–60fps 热循环中每帧多次 getBoundingClientRect 回流。
+    // 用 ResizeObserver 缓存画布与聊天入口布局矩形，消除 30–60fps 热循环中每帧 getBoundingClientRect 回流。
     if (typeof ResizeObserver !== 'undefined') {
-      const markDirty = () => { this._canvasRectDirty = true; };
+      const markDirty = () => {
+        this._canvasRectDirty = true;
+        this._launcherRectDirty = true;
+      };
       this._canvasResizeObserver = new ResizeObserver(markDirty);
       this._canvasResizeObserver.observe(this._canvas);
       if (this._canvas.parentElement) this._canvasResizeObserver.observe(this._canvas.parentElement);
@@ -1051,6 +1055,7 @@ export class PetApp {
       persistDesktopPos: (size) => app._persistDesktopPos(size),
       persistWrapOrigin: (x, y) => app._persistWrapOrigin(x, y),
       syncChatAnchor: (known) => app._syncChatAnchor(known),
+      refreshDesktopCapacity: () => app._refreshDesktopCapacity(),
       cancelSnapAnimation: () => app._cancelSnapAnimation(),
       showSnapHint: (edges) => app._showSnapHint(edges),
       sampleReleaseVelocity: (vx, vy, lastMoveMs) => app._sampleReleaseVelocity(vx, vy, lastMoveMs),
@@ -1077,7 +1082,9 @@ export class PetApp {
       get settings() { return app._settings; },
       get paused() { return app._paused; },
       get dragging() { return app._dragging; },
+      set dragging(v) { app._dragging = v; },
       get leftDown() { return app._leftDown; },
+      set leftDown(v) { app._leftDown = v; },
       get modelReady() { return Boolean(app._model?.isReady?.()); },
       get modelMotionNames() { return app._model?.getMotionNames() ?? []; },
       get ai() { return app._ai; },
@@ -1088,7 +1095,11 @@ export class PetApp {
       get remoteChat() { return app._remoteChat; },
       set remoteChat(v) { app._remoteChat = v; },
       get chatLauncher() { return app._chatLauncher; },
-      set chatLauncher(v) { app._chatLauncher = v; },
+      set chatLauncher(v) {
+        app._chatLauncher = v;
+        app._launcherRectDirty = true;
+        if (v) app._canvasResizeObserver?.observe(v);
+      },
       get chat() { return app._chat; },
       set chat(v) { app._chat = v; },
       get chatView() { return app._chatView; },
@@ -1133,10 +1144,6 @@ export class PetApp {
       set appliedRectX(v) { app._appliedRectX = v; },
       get appliedRectY() { return app._appliedRectY; },
       set appliedRectY(v) { app._appliedRectY = v; },
-      get leftDownMut() { return app._leftDown; },
-      set leftDownMut(v) { app._leftDown = v; },
-      get draggingMut() { return app._dragging; },
-      set draggingMut(v) { app._dragging = v; },
       getAndroidShell: () => androidShell(),
       loadTauriCore: () => import('@tauri-apps/api/core'),
       loadTauriEvent: () => import('@tauri-apps/api/event'),
@@ -1643,7 +1650,11 @@ export class PetApp {
   /** 入口按钮：聊天打开或设置关闭时隐藏（hidden 同时让命中区与穿透放行区一并撤掉）。 */
   private _syncChatLauncherVisible(): void {
     if (!this._chatLauncher) return;
-    this._chatLauncher.hidden = this._remoteChat.open || !this._settings.showChatButton;
+    const nextHidden = this._remoteChat.open || !this._settings.showChatButton;
+    if (this._chatLauncher.hidden !== nextHidden) {
+      this._chatLauncher.hidden = nextHidden;
+      this._launcherRectDirty = true;
+    }
   }
 
   private _pinballHost(): PinballRuntimeHost {
@@ -1727,10 +1738,6 @@ export class PetApp {
     cancelPinball(this._pinballHost());
   }
 
-  private _pinballCatchSizeScale(): number {
-    return computePinballCatchSizeScale(this._pinballHost());
-  }
-
   private _capturePinballCatch(): PinballCatchScore | null {
     return capturePinballCatch(this._pinballHost());
   }
@@ -1773,14 +1780,6 @@ export class PetApp {
     this._pinballHud.show(this._pinballHudHost(), result);
   }
 
-  private _onPinballBounce(event: PinballBounceEvent): void {
-    handlePinballBounce(this._pinballHost(), event);
-  }
-
-  private _flushPinballWindowPos(): void {
-    flushPinballWindowPos(this._pinballHost());
-  }
-
   private _startPinballDesktop(
     xCss: number,
     yCss: number,
@@ -1814,17 +1813,6 @@ export class PetApp {
     }
   }
 
-  /** 原生动画引擎负责时间线和缓动；窗口不是 DOM 元素，逐帧仅桥接位置。 */
-  private async _animateSnap(
-    update: (progress: number) => void | Promise<void>, durMs = 220,
-  ): Promise<boolean> {
-    return animateSnap(this._windowGeometryHost(), update, durMs);
-  }
-
-  private async _animateWindowToPhys(tx: number, ty: number, durMs = 220): Promise<void> {
-    await animateWindowToPhys(this._windowGeometryHost(), tx, ty, durMs);
-  }
-
   /**
    * Android 拖动结束：惯性滑行 + 贴边吸附（缓动归位）+ 位置持久化。
    */
@@ -1844,10 +1832,6 @@ export class PetApp {
     saveSettings(this._settings);
     shell?.setPref('petX', String(Math.round(x)));
     shell?.setPref('petY', String(Math.round(y)));
-  }
-
-  private _animateOriginTo(tx: number, ty: number, durMs = 220): void {
-    animateOriginTo(this._windowGeometryHost(), tx, ty, durMs);
   }
 
   // ---------- 台词 ----------
@@ -2578,6 +2562,7 @@ export class PetApp {
       getStaticBounds: () => app._model?.getStaticBounds() ?? null,
       getShownStageRectCss: () => app._shownStageRectCss(),
       readCanvasRect: () => app._readCanvasRect(),
+      markLauncherRectDirty: () => { app._launcherRectDirty = true; },
     });
     positionChatLauncher(host, canvasRect);
   }
@@ -2591,44 +2576,63 @@ export class PetApp {
     this._reduceMotionQuery ??= window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
     const reduceMotion = this._reduceMotionQuery?.matches ?? false;
     this._lift?.update(dt, reduceMotion);
-    const windState = { windX: this._dragWindX, windY: this._dragWindY, active: this._dragWindActive };
-    stepDragPhysicsWind({
-      dt,
-      reduceMotion,
-      mirror: Boolean(this._settings?.mirror),
-      dragging: this._dragging,
-      nativeDragging: this._nativeDragging,
+    const windState = (this._dragWindState ??= { windX: 0, windY: 0, active: false });
+    const windOpts = (this._dragWindOpts ??= {
+      dt: 0,
+      reduceMotion: false,
+      mirror: false,
+      dragging: false,
+      nativeDragging: false,
       lift: this._lift,
       pinball: this._pinball,
       state: windState,
-      setPhysicsWind: this._model?.setPhysicsWind ? (wx, wy) => this._model.setPhysicsWind(wx, wy) : undefined,
+      setPhysicsWind: (wx, wy) => { this._model?.setPhysicsWind?.(wx, wy); },
     });
-    this._dragWindX = windState.windX;
-    this._dragWindY = windState.windY;
-    this._dragWindActive = windState.active;
+    windOpts.dt = dt;
+    windOpts.reduceMotion = reduceMotion;
+    windOpts.mirror = Boolean(this._settings?.mirror);
+    windOpts.dragging = this._dragging;
+    windOpts.nativeDragging = this._nativeDragging;
+    windOpts.lift = this._lift;
+    windOpts.pinball = this._pinball;
+    stepDragPhysicsWind(windOpts);
     this._model?.update(dt);
   }
 
-  /** 模型 → backing-store 像素：渲染与命中反解共享同一变换。 */
-  private _modelViewportTransform(): { scale: number; originX: number; originY: number } {
-    return computeModelViewportTransform({
+  /** 模型 → backing-store 像素：渲染与命中反解共享同一变换（复用参数与闭包，避免每帧重复分配）。 */
+  private _modelViewportTransform(): ModelViewportTransform {
+    const opts = (this._viewportTransformOpts ??= {
       wrapWindow: this._wrapWindow,
       platform,
-      chatViewOpen: Boolean(this._chatView?.isOpen),
-      canvasWidth: this._canvas?.width ?? 0,
-      canvasHeight: this._canvas?.height ?? 0,
-      dpr: this._dpr,
-      contentScaleCss: this._contentScaleCss,
-      originCssX: this._originCssX,
-      originCssY: this._originCssY,
-      appliedRectX: this._appliedRectX,
-      appliedRectY: this._appliedRectY,
-      boundsAspect: this._model?.boundsAspect ?? 0,
-      boundsH: this._model?.boundsH ?? 1,
+      chatViewOpen: false,
+      canvasWidth: 0,
+      canvasHeight: 0,
+      dpr: 1,
+      contentScaleCss: 0,
+      originCssX: 0,
+      originCssY: 0,
+      appliedRectX: 0,
+      appliedRectY: 0,
+      boundsAspect: 0,
+      boundsH: 1,
       renderMarginRatio: PetApp._renderMarginRatio,
-      tweenCss: this._scaleTweenValue(),
+      tweenCss: null,
       getStaticBounds: () => this._model.getStaticBounds(),
     });
+    opts.wrapWindow = this._wrapWindow;
+    opts.chatViewOpen = Boolean(this._chatView?.isOpen);
+    opts.canvasWidth = this._canvas?.width ?? 0;
+    opts.canvasHeight = this._canvas?.height ?? 0;
+    opts.dpr = this._dpr;
+    opts.contentScaleCss = this._contentScaleCss;
+    opts.originCssX = this._originCssX;
+    opts.originCssY = this._originCssY;
+    opts.appliedRectX = this._appliedRectX;
+    opts.appliedRectY = this._appliedRectY;
+    opts.boundsAspect = this._model?.boundsAspect ?? 0;
+    opts.boundsH = this._model?.boundsH ?? 1;
+    opts.tweenCss = this._scaleTweenValue();
+    return computeModelViewportTransform(opts);
   }
 
   /** 当前补间值（CSS 口径）；无补间或已播完落定返回 null。 */
@@ -2806,10 +2810,18 @@ export class PetApp {
       getAndroidShell: () => androidShell(),
       isPointerInteracting: () => app._isPointerInteracting(),
       readCanvasRect: () => app._readCanvasRect(),
-      getExtraHitRects: () => [
-        ...(app._chatView?.hitRects() ?? (app._chatLauncher && !app._chatLauncher.hidden ? [app._chatLauncher.getBoundingClientRect()] : [])),
-        ...(app._shellSyncNotice ? [app._shellSyncNotice.getBoundingClientRect()] : []),
-      ],
+      readChatLauncherRect: () => app._readChatLauncherNorm(),
+      getExtraHitRects: () => {
+        const extra: BoxRect[] = [];
+        if (app._chatView) {
+          extra.push(...app._chatView.hitRects());
+        } else {
+          const launcherBox = app._readChatLauncherBox();
+          if (launcherBox) extra.push(launcherBox);
+        }
+        if (app._shellSyncNotice) extra.push(app._shellSyncNotice.getBoundingClientRect());
+        return extra;
+      },
       get hitMaskCanvas() { return app._hitMaskCanvas; },
       set hitMaskCanvas(v) { app._hitMaskCanvas = v; },
       get hitMaskCtx() { return app._hitMaskCtx; },
@@ -2847,23 +2859,50 @@ export class PetApp {
       || (this._chatView?.pointerActive ?? false);
   }
 
-  /** 独立 UI 命中边界：不读取人物像素，也不受人物透明度或穿透状态影响。 */
-  private _chatLauncherRect(): [number, number, number, number] | null {
+  /** 缓存读取聊天入口按钮布局：稳态零 getBoundingClientRect 回流，布局/显隐变更才刷新。 */
+  private _readChatLauncherBox(): BoxRect | null {
+    const launcher = this._chatLauncher;
+    if (!launcher || launcher.hidden) {
+      this._cachedLauncherHidden = true;
+      this._cachedLauncherBox = null;
+      this._cachedLauncherNorm = null;
+      return null;
+    }
+    if (this._canvasResizeObserver) {
+      if (
+        !this._launcherRectDirty &&
+        !this._cachedLauncherHidden &&
+        this._cachedLauncherViewW === window.innerWidth &&
+        this._cachedLauncherViewH === window.innerHeight
+      ) {
+        return this._cachedLauncherBox;
+      }
+      const r = launcher.getBoundingClientRect();
+      this._cachedLauncherHidden = false;
+      this._cachedLauncherViewW = window.innerWidth;
+      this._cachedLauncherViewH = window.innerHeight;
+      this._launcherRectDirty = false;
+      if (r.width > 0 && r.height > 0) {
+        this._cachedLauncherBox = { left: r.left, top: r.top, width: r.width, height: r.height };
+        this._cachedLauncherNorm = window.innerWidth > 0 && window.innerHeight > 0
+          ? [r.left / window.innerWidth, r.top / window.innerHeight, r.width / window.innerWidth, r.height / window.innerHeight]
+          : null;
+      } else {
+        this._cachedLauncherBox = null;
+        this._cachedLauncherNorm = null;
+      }
+      return this._cachedLauncherBox;
+    }
+    const r = launcher.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? r : null;
+  }
+
+  private _readChatLauncherNorm(): [number, number, number, number] | null {
+    if (this._canvasResizeObserver) {
+      this._readChatLauncherBox();
+      return this._cachedLauncherNorm;
+    }
     return computeChatLauncherRect(this._chatLauncher);
-  }
-
-  private _hitMaskGeometryKey(): string {
-    return buildHitMaskGeometryKey(this._hitMaskHost());
-  }
-
-  private static _unionRect(rects: { left: number; top: number; width: number; height: number }[]):
-    { left: number; top: number; width: number; height: number } {
-    return unionRect(rects);
-  }
-
-  private static _clipRect(x: { left: number; top: number; width: number; height: number }, w: number, h: number):
-    { left: number; top: number; width: number; height: number } {
-    return clipRect(x, w, h);
   }
 
   /** 只重发缓存掩码，不在输入回调读取/改写渲染缓冲。 */

@@ -150,11 +150,19 @@ internal class OverlayHitRegionController(
     /** 前端上报像素占用掩码（0/1 字符串，cols×rows 覆盖整个窗口）。 */
     fun setHitMask(cols: Int, rows: Int, data: String) {
         if (cols <= 0 || rows <= 0 || data.length != cols * rows) return
-        val bytes = ByteArray(data.length) { if (data[it] == '1') 1 else 0 }
         val prev = hitMask
-        if (prev != null && prev.cols == cols && prev.rows == rows && prev.data.contentEquals(bytes)) {
-            return
+        if (prev != null && prev.cols == cols && prev.rows == rows && prev.data.size == data.length) {
+            var same = true
+            for (i in 0 until data.length) {
+                val bit: Byte = if (data[i] == '1') 1 else 0
+                if (prev.data[i] != bit) {
+                    same = false
+                    break
+                }
+            }
+            if (same) return
         }
+        val bytes = ByteArray(data.length) { if (data[it] == '1') 1 else 0 }
         val mask = HitMask(cols, rows, bytes)
         hitMask = mask
         if (Build.VERSION.SDK_INT >= 33) {

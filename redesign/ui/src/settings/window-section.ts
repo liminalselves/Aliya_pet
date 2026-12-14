@@ -29,6 +29,7 @@ import {
 
 export interface WindowSectionHandle {
   applyGameModeFromEvent(enabled: boolean): void;
+  refreshGameMode(): void;
 }
 
 /** 全局快捷键录制行：点按钮后按下组合键；Esc 取消，Backspace/Delete 清除。 */
@@ -373,14 +374,17 @@ export function mountWindowSection(
       ctx.onRefresh(syncSysBadge);
       syncGameModeCard(gameModeEnabled);
 
-      const initEpoch = gameModeEpoch;
-      void import('@tauri-apps/api/core')
-        .then((m) => m.invoke<boolean>('get_game_mode'))
-        .then((enabled) => {
-          if (gameModeEpoch !== initEpoch) return;
-          applyGameModeState(Boolean(enabled));
-        })
-        .catch(() => {});
+      const refreshGameModeFromShell = () => {
+        const queryEpoch = gameModeEpoch;
+        void import('@tauri-apps/api/core')
+          .then((m) => m.invoke<boolean>('get_game_mode'))
+          .then((enabled) => {
+            if (gameModeEpoch !== queryEpoch) return;
+            applyGameModeState(Boolean(enabled));
+          })
+          .catch(() => {});
+      };
+      refreshGameModeFromShell();
 
       mountHotkeyRow(sysCard.body, ctx, {
         title: '游戏模式快捷键',
@@ -417,6 +421,17 @@ export function mountWindowSection(
     applyGameModeFromEvent(enabled: boolean) {
       gameModeEpoch += 1;
       applyGameModeState(enabled);
+    },
+    refreshGameMode() {
+      if (platform !== 'tauri') return;
+      const queryEpoch = gameModeEpoch;
+      void import('@tauri-apps/api/core')
+        .then((m) => m.invoke<boolean>('get_game_mode'))
+        .then((enabled) => {
+          if (gameModeEpoch !== queryEpoch) return;
+          applyGameModeState(Boolean(enabled));
+        })
+        .catch(() => {});
     },
   };
 }

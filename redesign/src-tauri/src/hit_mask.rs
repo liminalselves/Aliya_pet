@@ -96,7 +96,8 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
+    let last_chunk_idx = bytes.len() / 4 - 1;
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -106,18 +107,35 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             if chunk[3] != b'=' {
                 let d = val(chunk[3])?;
                 out.push((c << 6) | d);
+            } else if idx != last_chunk_idx {
+                return None;
             }
-        } else if chunk[3] != b'=' {
+        } else if chunk[3] != b'=' || idx != last_chunk_idx {
             return None;
         }
     }
     Some(out)
 }
 
+fn expected_bits_len_for(cols: u32, rows: u32) -> Option<usize> {
+    let cells = (cols as usize).checked_mul(rows as usize)?;
+    (cells > 0).then(|| cells.div_ceil(8))
+}
+
 impl HitMask {
     fn expected_bits_len(&self) -> Option<usize> {
-        let cells = (self.cols as usize).checked_mul(self.rows as usize)?;
-        (cells > 0).then(|| cells.div_ceil(8))
+        expected_bits_len_for(self.cols, self.rows)
+    }
+
+    fn apply_bits(&mut self, cols: u32, rows: u32, bits: Vec<u8>) -> bool {
+        if expected_bits_len_for(cols, rows).is_some_and(|need| bits.len() == need) {
+            self.cols = cols;
+            self.rows = rows;
+            self.bits = bits;
+            true
+        } else {
+            false
+        }
     }
 
     fn has_valid_mask(&self) -> bool {
@@ -176,14 +194,12 @@ pub fn update_hit_mask(
         if let (Some(c), Some(r)) = (cols, rows) {
             if let Some(encoded) = data_bits {
                 if let Some(decoded) = decode_base64(&encoded) {
-                    m.cols = c;
-                    m.rows = r;
-                    m.bits = decoded;
+                    m.apply_bits(c, r, decoded);
                 }
             } else if let Some(cells) = data {
-                m.cols = c;
-                m.rows = r;
-                m.bits = pack_mask_bytes(&cells);
+                if (c as usize).checked_mul(r as usize) == Some(cells.len()) {
+                    m.apply_bits(c, r, pack_mask_bytes(&cells));
+                }
             }
         }
         m.interacting = interacting;
@@ -307,6 +323,7 @@ pub fn spawn_click_through(app: tauri::AppHandle, state: HitMaskState) {
             std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
             if unsafe { GetCursorPos(&mut pt) } == 0 {
+                sleep_ms = 100;
                 continue;
             }
             let pendant_visible = crate::pendant::follow_pendant(
@@ -384,23 +401,25 @@ pub fn spawn_click_through(app: tauri::AppHandle, state: HitMaskState) {
                         continue;
                     }
                 }
-                last_checked.insert(label, ((pt.x, pt.y), rect, rev, now));
                 let want = if crate::hotkey::game_mode() {
-                    true
+                    Some(true)
                 } else {
                     let Ok(map) = state.lock() else { continue };
-                    match want_ignore_at(map.get(label), (pt.x, pt.y), rect) {
-                        Some(w) => w,
-                        None => continue, // 光标在窗口外：保持当前状态
-                    }
+                    want_ignore_at(map.get(label), (pt.x, pt.y), rect)
                 };
-                if ignoring.get(label).copied().unwrap_or(false) != want
-                    && win.set_ignore_cursor_events(want).is_ok()
-                {
+                let Some(want) = want else {
+                    last_checked.insert(label, ((pt.x, pt.y), rect, rev, now));
+                    continue; // 光标在窗口外：保持当前状态
+                };
+                if ignoring.get(label).copied().unwrap_or(false) != want {
+                    if win.set_ignore_cursor_events(want).is_err() {
+                        continue;
+                    }
                     ignoring.insert(label, want);
                     #[cfg(debug_assertions)]
                     println!("[{label}] click-through ignore = {want}");
                 }
+                last_checked.insert(label, ((pt.x, pt.y), rect, rev, now));
             }
             // 所有受管透明窗口均隐藏时退到 100ms 低频检测，空闲时不 60Hz 空转。
             sleep_ms = if any_visible { 16 } else { 100 };
@@ -555,5 +574,14 @@ mod tests {
             assert_eq!(m.cell_opaque(i), Some(expected != 0));
         }
         assert_eq!(decode_base64("AQID"), Some(vec![0x01, 0x02, 0x03]));
+        // '=' 填充只允许出现在最后一个 4 字节块
+        assert!(decode_base64("mg==AQID").is_none());
+        assert!(decode_base64("AAA=AQID").is_none());
+        assert!(decode_base64("mg=A").is_none());
+        assert_eq!(decode_base64("AQE="), Some(vec![0x01, 0x01]));
+        // 长度与 cols*rows 不匹配时拒绝覆写原有合法掩码
+        let mut guard = m;
+        assert!(!guard.apply_bits(8, 8, vec![0xFF]));
+        assert_eq!((guard.cols, guard.rows, guard.bits.len()), (4, 2, 1));
     }
 }

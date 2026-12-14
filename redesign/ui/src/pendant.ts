@@ -380,13 +380,16 @@ async function applySettings(s: PetSettings): Promise<void> {
         if (epoch !== visibilityEpoch) return;
         stage.classList?.remove('hiding');
         stop();
-        void tauriWindow?.hide().then(notifySleep).catch(() => {});
+        void tauriWindow?.hide()
+          .then(() => { if (epoch === visibilityEpoch) notifySleep(); })
+          .catch(() => {});
       }, 160);
       return;
     }
     stage.classList?.remove('visible', 'hiding');
     stop();
     await tauriWindow.hide().catch(() => {});
+    if (epoch !== visibilityEpoch) return;
     notifySleep();
     return;
   }

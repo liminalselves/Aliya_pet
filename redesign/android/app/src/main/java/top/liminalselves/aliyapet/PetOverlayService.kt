@@ -51,7 +51,9 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
     private lateinit var params: WindowManager.LayoutParams
     private var dialogueBubble: DialogueBubbleWindow? = null
     private var pinballCatchHud: PinballCatchHudWindow? = null
+    @Volatile
     private var screenOff = false
+    @Volatile
     private var windowAttached = false
     private var openingMain = false
     private var maximumObscuringOpacity: Float? = null
@@ -65,7 +67,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         OverlayNotificationHelper(this, CHANNEL_ID, ACTION_QUIT)
     }
 
-    private val hitRegionController: OverlayHitRegionController by lazy {
+    private val hitRegionControllerLazy = lazy {
         OverlayHitRegionController(
             isWindowAttached = { windowAttached },
             getWebView = { if (::web.isInitialized) web else null },
@@ -74,8 +76,10 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             getMaximumObscuringOpacity = { maximumObscuringOpacity },
         )
     }
+    private val hitRegionController: OverlayHitRegionController
+        get() = hitRegionControllerLazy.value
 
-    private val snapAnimator: OverlaySnapAnimator by lazy {
+    private val snapAnimatorLazy = lazy {
         OverlaySnapAnimator(
             isWindowAttached = { windowAttached },
             getDensity = { density },
@@ -85,8 +89,10 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             jsNum = { jsNum(it) },
         )
     }
+    private val snapAnimator: OverlaySnapAnimator
+        get() = snapAnimatorLazy.value
 
-    private val pinballController: OverlayPinballController by lazy {
+    private val pinballControllerLazy = lazy {
         OverlayPinballController(
             ctx = this,
             isWindowAttached = { windowAttached },
@@ -102,6 +108,8 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             cancelSnapAnimation = { notify -> snapAnimator.cancel(notify) },
         )
     }
+    private val pinballController: OverlayPinballController
+        get() = pinballControllerLazy.value
 
     private val touchController: OverlayTouchController by lazy {
         OverlayTouchController(
@@ -129,7 +137,11 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenOff = true
-                    if (pinballController.stopLoop(resetRefreshRate = true, clearSnapshot = true) && windowAttached) {
+                    if (
+                        pinballControllerLazy.isInitialized() &&
+                        pinballController.stopLoop(resetRefreshRate = true, clearSnapshot = true) &&
+                        windowAttached
+                    ) {
                         try {
                             updatePetWindow()
                         } catch (_: Exception) {
@@ -273,12 +285,12 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
 
     override fun onDestroy() {
         windowAttached = false
-        pinballController.destroy()
+        if (pinballControllerLazy.isInitialized()) pinballController.destroy()
         dialogueBubble?.destroy()
         dialogueBubble = null
         pinballCatchHud?.destroy()
         pinballCatchHud = null
-        snapAnimator.cancel(notify = false)
+        if (snapAnimatorLazy.isInitialized()) snapAnimator.cancel(notify = false)
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: Exception) {
@@ -288,7 +300,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         } catch (_: Exception) {
         }
         if (::web.isInitialized) {
-            hitRegionController.cleanup()
+            if (hitRegionControllerLazy.isInitialized()) hitRegionController.cleanup()
             web.destroy()
         }
         super.onDestroy()
@@ -487,7 +499,7 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        pinballController.onConfigurationChanged()
+        if (pinballControllerLazy.isInitialized()) pinballController.onConfigurationChanged()
         if (::web.isInitialized) evalShellEvent("display-changed")
     }
 

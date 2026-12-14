@@ -157,13 +157,31 @@ test('正则显示规则：按角色与 hide 效果过滤、按数组顺序串�
   assert.equal(applyDisplayRules(text, rules, 'assistant'), '你好机密ai可见');
   assert.equal(applyDisplayRules(text, rules, 'user'), '[内心独白]你好ai可见第二层');
   assert.equal(applyDisplayRules(undefined, rules, 'assistant'), '');
-  // 灾难性回溯嵌套量词与超长规则应被拒绝，不能阻塞主线程
+  // 灾难性回溯嵌套量词（含多层括号与 {m,n}）与超长 hide 规则应被拒绝，不能阻塞主线程
   const dangerous = normalizeRegexRules([
     { id: 'redos1', pattern: '(a+)+$', targets: ['assistant'], effects: ['hide'] },
     { id: 'redos2', pattern: '(.*)*x', targets: ['assistant'], effects: ['hide'] },
+    { id: 'redos3', pattern: '((a+))+$', targets: ['assistant'], effects: ['hide'] },
+    { id: 'redos4', pattern: '(a{2,3}){2,}', targets: ['assistant'], effects: ['hide'] },
+    { id: 'redos5', pattern: '(?:\\d{2,}-)+', targets: ['assistant'], effects: ['hide'] },
     { id: 'toolong', pattern: 'a'.repeat(600), targets: ['assistant'], effects: ['hide'] },
   ]);
   assert.equal(dangerous.length, 0);
+  // 字符类 [...] 与转义括号/量词不应被误判为嵌套量词；仅作用于 LLM 上下文的 aiInvisible 规则不受客户端 ReDoS 过滤误伤
+  const safeAndAiOnly = normalizeRegexRules([
+    { id: 'charclass', pattern: '([a+])+', targets: ['assistant'], effects: ['hide'] },
+    { id: 'escaped', pattern: '(\\(a\\+\\))+', targets: ['assistant'], effects: ['hide'] },
+    { id: 'nonrepeat', pattern: '(a{1})+', targets: ['assistant'], effects: ['hide'] },
+    { id: 'ai-only-nested', pattern: '(a+)+$', targets: ['assistant'], effects: ['aiInvisible'] },
+    { id: 'ai-only-long', pattern: 'a'.repeat(600), targets: ['assistant'], effects: ['aiInvisible'] },
+    { id: 'ai-only-invalid', pattern: '(', targets: ['assistant'], effects: ['aiInvisible'] },
+  ]);
+  assert.deepEqual(
+    Array.from(safeAndAiOnly.map(r => r.id)),
+    ['charclass', 'escaped', 'nonrepeat', 'ai-only-nested', 'ai-only-long'],
+  );
+  assert.equal(applyDisplayRules('a+a+!', [safeAndAiOnly[0]], 'assistant'), '!');
+  assert.equal(applyDisplayRules('(a+)(a+)ok', [safeAndAiOnly[1]], 'assistant'), 'ok');
   const redosInput = 'a'.repeat(40) + '!';
   assert.equal(
     applyDisplayRules(redosInput, [{ id: 'raw', pattern: '(a+)+$', targets: ['assistant'], effects: ['hide'] }], 'assistant'),

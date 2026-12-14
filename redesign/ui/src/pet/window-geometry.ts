@@ -91,6 +91,7 @@ export interface WindowGeometryHost {
   persistDesktopPos(size?: { width: number; height: number }): void;
   persistWrapOrigin(x?: number, y?: number): void;
   syncChatAnchor(known?: { cssW: number; cssH: number }): void;
+  refreshDesktopCapacity(): void;
   cancelSnapAnimation(): void;
   showSnapHint(edges: string[]): void;
   sampleReleaseVelocity(vx: number, vy: number, lastMoveMs: number): { vx: number; vy: number; speed: number };
@@ -611,7 +612,7 @@ export function onDragFinished(
       if (token !== host.snapAnimToken || host.windowGeometryPending) return;
       host.persistDesktopPos();
       // 拖到另一块显示器后按新显示器重新开足容量（唯一一次需要隐藏交接的场景）。
-      refreshDesktopCapacity(host);
+      host.refreshDesktopCapacity();
     })
     .catch(error => {
       console.warn('Failed to finish pet drag', error);

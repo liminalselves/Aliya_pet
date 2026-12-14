@@ -11,11 +11,87 @@ const MAX_PATTERN_LENGTH = 512;
 const REGEX_CACHE_LIMIT = 256;
 const compiledRegexCache = new Map<string, RegExp | null>();
 
-/** 粗筛明显嵌套量词（如 (a+)+ / (.*)* / (.+){2,}），防止服务端恶意或错误规则冻死主线程。 */
+function readQuantifier(pattern: string, start: number): { end: number; repeating: boolean } | null {
+  const ch = pattern[start];
+  if (ch === '+' || ch === '*') {
+    return { end: start + (pattern[start + 1] === '?' ? 2 : 1), repeating: true };
+  }
+  if (ch === '?') {
+    return { end: start + (pattern[start + 1] === '?' ? 2 : 1), repeating: false };
+  }
+  if (ch === '{') {
+    const match = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(start));
+    if (match) {
+      const min = Number(match[1]);
+      const hasComma = match[0].includes(',');
+      const max = hasComma ? (match[2] === '' ? Infinity : Number(match[2])) : min;
+      let end = start + match[0].length;
+      if (pattern[end] === '?') end++;
+      return { end, repeating: max > 1 };
+    }
+  }
+  return null;
+}
+
+/** 词法扫描检测嵌套重复量词（跳过转义与 [...] 字符类，覆盖多层括号与 {m,n}），防止灾难性回溯。 */
 function isUnsafeNestedQuantifier(pattern: string): boolean {
   if (pattern.length > MAX_PATTERN_LENGTH) return true;
-  // 检测括号组内含重复量词且紧跟外层重复量词的典型灾难回溯形态
-  return /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/.test(pattern);
+  const groupHasRepeat: boolean[] = [];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      groupHasRepeat.push(false);
+      if (pattern[i + 1] === '?') {
+        const next = pattern[i + 2];
+        if (next === ':' || next === '=' || next === '!') {
+          i += 2;
+        } else if (next === '<') {
+          if (pattern[i + 3] === '=' || pattern[i + 3] === '!') {
+            i += 3;
+          } else {
+            const close = pattern.indexOf('>', i + 3);
+            if (close !== -1) i = close;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === ')') {
+      const innerHasRepeat = groupHasRepeat.pop() ?? false;
+      const quant = readQuantifier(pattern, i + 1);
+      if (quant) {
+        if (quant.repeating && innerHasRepeat) return true;
+        if (groupHasRepeat.length > 0 && (innerHasRepeat || quant.repeating)) {
+          groupHasRepeat[groupHasRepeat.length - 1] = true;
+        }
+        i = quant.end - 1;
+      } else if (groupHasRepeat.length > 0 && innerHasRepeat) {
+        groupHasRepeat[groupHasRepeat.length - 1] = true;
+      }
+      continue;
+    }
+    const quant = readQuantifier(pattern, i);
+    if (quant) {
+      if (quant.repeating && groupHasRepeat.length > 0) {
+        groupHasRepeat[groupHasRepeat.length - 1] = true;
+      }
+      i = quant.end - 1;
+    }
+  }
+  return false;
 }
 
 function getCompiledRegex(pattern: string): RegExp | null {
@@ -68,7 +144,16 @@ export function normalizeRegexRules(raw: unknown): AgentRegexRule[] {
     const targets = pickStrings(value.targets).filter(v => v === 'user' || v === 'assistant');
     const effects = pickStrings(value.effects).filter(v => v === 'hide' || v === 'aiInvisible');
     if (targets.length === 0 || effects.length === 0) continue;
-    if (!getCompiledRegex(value.pattern)) continue;
+    if (effects.includes('hide')) {
+      if (!getCompiledRegex(value.pattern)) continue;
+    } else {
+      // 仅作用于 LLM 上下文的 aiInvisible 规则不在客户端执行，只校验语法合法性，避免误过滤。
+      try {
+        new RegExp(value.pattern, 'gu');
+      } catch {
+        continue;
+      }
+    }
     out.push({ id: value.id, pattern: value.pattern, targets, effects });
     if (out.length >= 64) break;
   }

@@ -8,10 +8,43 @@
 //!   `TrySuspend`（由 WebView2 自动切换低内存目标，不混用 `SetMemoryUsageTargetLevel`），
 //!   显示前按先 `Resume()` 后 `SetIsVisible(true)` 顺序唤醒，非 UI 线程调用时同步等待落定。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 /// 启动后可按可见性降内存/挂起的预创建辅助窗口（不含主桌宠 pet）。
 const AUX_WINDOWS: &[&str] = &["settings", "records", "update", "chat", "pendant"];
+
+/// 各辅助窗口的单调唤醒代次号（与 AUX_WINDOWS 一一对应）：
+/// `resume_window` 递增代次；延迟挂起与启动修剪在调度前快照代次，主线程真正挂起前必须
+/// 校验「代次未变且 `!is_visible`」，防止误挂起正在异步加载模型、尚未 `show()` 的 `pendant`。
+static WINDOW_EPOCHS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn window_epoch_slot(label: &str) -> Option<&'static AtomicU64> {
+    let idx = AUX_WINDOWS.iter().position(|&l| l == label)?;
+    WINDOW_EPOCHS.get(idx)
+}
+
+fn current_epoch(label: &str) -> u64 {
+    window_epoch_slot(label)
+        .map(|slot| slot.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+fn bump_epoch(label: &str) -> u64 {
+    window_epoch_slot(label)
+        .map(|slot| slot.fetch_add(1, Ordering::AcqRel) + 1)
+        .unwrap_or(0)
+}
+
+fn should_suspend_for_epoch(label: &str, expected_epoch: u64, is_visible: bool) -> bool {
+    !is_visible && current_epoch(label) == expected_epoch
+}
 
 /// 预创建辅助窗口在隐藏态的内存治理档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,12 +81,17 @@ fn is_window_ui_thread(win: &WebviewWindow) -> bool {
 }
 
 /// 将隐藏窗口对应的 WebView2 按分层策略降内存或挂起。
-/// 若窗口当前仍可见则直接跳过，避免误作用于用户正在交互的界面。
+/// 若窗口当前仍可见或代次已递增则直接跳过，避免误作用于用户正在交互或刚唤醒加载中的界面。
 pub fn suspend_window(win: &WebviewWindow) {
+    let expected_epoch = current_epoch(win.label());
+    suspend_window_if_epoch(win, expected_epoch);
+}
+
+fn suspend_window_if_epoch(win: &WebviewWindow, expected_epoch: u64) {
     let Some(policy) = sleep_policy(win.label()) else {
         return;
     };
-    if win.is_visible().unwrap_or(true) {
+    if !should_suspend_for_epoch(win.label(), expected_epoch, win.is_visible().unwrap_or(true)) {
         return;
     }
     #[cfg(windows)]
@@ -67,10 +105,12 @@ pub fn suspend_window(win: &WebviewWindow) {
         use windows_core::Interface;
         use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
+        let label = win.label().to_string();
         let hwnd_val = win.hwnd().ok().map(|h| h.0 as isize);
         let _ = win.with_webview(move |wv| unsafe {
-            // 派发到主线程期间窗口若已重新显示，立即放弃降内存/挂起，避免与打开竞态。
-            if hwnd_val.is_some_and(|h| IsWindowVisible(h as _) != 0) {
+            // 派发到主线程期间窗口若已重新显示或已调用 resume_window，立即放弃降内存/挂起。
+            let visible = hwnd_val.is_some_and(|h| IsWindowVisible(h as _) != 0);
+            if !should_suspend_for_epoch(&label, expected_epoch, visible) {
                 return;
             }
             let controller = wv.controller();
@@ -102,11 +142,12 @@ pub fn suspend_window(win: &WebviewWindow) {
 }
 
 /// 显示窗口前按分层策略恢复 WebView2（`LowMemoryOnly` 恢复 NORMAL，`Suspend` 先 Resume 再恢复可见合成）。
-/// 非 UI 线程调用时同步等待主线程执行完成（限时兜底），避免 `show()` / 事件广播抢跑。
+/// 先递增窗口代次以作废所有在途的延迟挂起/启动修剪；非 UI 线程调用时同步等待主线程执行完成。
 pub fn resume_window(win: &WebviewWindow) {
     let Some(policy) = sleep_policy(win.label()) else {
         return;
     };
+    bump_epoch(win.label());
     #[cfg(windows)]
     {
         use std::sync::mpsc;
@@ -175,7 +216,9 @@ pub fn trim_process_working_set() {
 }
 
 /// 延迟挂起指定标签的隐藏窗口并修剪主进程工作集（给收尾 IPC/事件留出送达窗口）。
+/// 调度前快照代次，主线程真正挂起前校验代次未变且窗口仍隐藏。
 pub fn schedule_suspend_window(app: &AppHandle, label: &'static str, delay_ms: u64) {
+    let expected_epoch = current_epoch(label);
     let handle = app.clone();
     std::thread::spawn(move || {
         if delay_ms > 0 {
@@ -184,8 +227,8 @@ pub fn schedule_suspend_window(app: &AppHandle, label: &'static str, delay_ms: u
         let app_for_main = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if let Some(win) = app_for_main.get_webview_window(label) {
-                if !win.is_visible().unwrap_or(true) {
-                    suspend_window(&win);
+                if should_suspend_for_epoch(label, expected_epoch, win.is_visible().unwrap_or(true)) {
+                    suspend_window_if_epoch(&win, expected_epoch);
                     trim_process_working_set();
                 }
             }
@@ -193,16 +236,20 @@ pub fn schedule_suspend_window(app: &AppHandle, label: &'static str, delay_ms: u
     });
 }
 
-/// 启动后等待各预创建页面完成初始加载，再挂起当前隐藏的辅助窗口并修剪冷工作集。
+/// 启动后等待各预创建页面完成初始加载，再挂起当前隐藏且未被唤醒过的辅助窗口并修剪冷工作集。
 pub fn schedule_startup_trim(app: AppHandle) {
+    let snapshots: Vec<(&'static str, u64)> = AUX_WINDOWS
+        .iter()
+        .map(|&label| (label, current_epoch(label)))
+        .collect();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(3500));
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            for &label in AUX_WINDOWS {
+            for (label, expected_epoch) in snapshots {
                 if let Some(win) = handle.get_webview_window(label) {
-                    if !win.is_visible().unwrap_or(true) {
-                        suspend_window(&win);
+                    if should_suspend_for_epoch(label, expected_epoch, win.is_visible().unwrap_or(true)) {
+                        suspend_window_if_epoch(&win, expected_epoch);
                     }
                 }
             }
@@ -241,8 +288,22 @@ mod tests {
 
     #[test]
     fn aux_windows_all_have_explicit_sleep_policy() {
+        assert_eq!(AUX_WINDOWS.len(), WINDOW_EPOCHS.len());
         for &label in AUX_WINDOWS {
             assert!(sleep_policy(label).is_some(), "缺少策略: {label}");
+            assert!(window_epoch_slot(label).is_some(), "缺少代次槽: {label}");
         }
+    }
+
+    #[test]
+    fn epoch_guard_cancels_stale_suspend_even_before_window_becomes_visible() {
+        let snap = current_epoch("pendant");
+        assert!(should_suspend_for_epoch("pendant", snap, false));
+        assert!(!should_suspend_for_epoch("pendant", snap, true));
+        let next = bump_epoch("pendant");
+        assert!(next > snap);
+        // 模拟 wake_pendant 已执行、前端仍在异步加载模型尚未 show()：旧快照必须放弃挂起。
+        assert!(!should_suspend_for_epoch("pendant", snap, false));
+        assert!(should_suspend_for_epoch("pendant", next, false));
     }
 }

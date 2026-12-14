@@ -28,8 +28,8 @@ export interface ShellBridgeHost {
   readonly canvas: HTMLCanvasElement | null;
   readonly settings: PetSettings;
   readonly paused: boolean;
-  readonly dragging: boolean;
-  readonly leftDown: boolean;
+  dragging: boolean;
+  leftDown: boolean;
   readonly modelReady: boolean;
   readonly modelMotionNames: string[];
   readonly ai: PetAI | null;
@@ -64,8 +64,6 @@ export interface ShellBridgeHost {
   originCssY: number;
   appliedRectX: number;
   appliedRectY: number;
-  leftDownMut: boolean;
-  draggingMut: boolean;
 
   getAndroidShell(): AndroidShell | null;
   loadTauriCore(): Promise<typeof import('@tauri-apps/api/core')>;
@@ -366,10 +364,10 @@ export function handleNativeDragStart(host: ShellBridgeHost, downCssX?: number, 
   host.capturePinballCatch();
   host.cancelSnapAnimation();
   host.pinballCaughtPointerId = null;
-  host.leftDownMut = false;
+  host.leftDown = false;
   host.dragCandidate = false;
-  if (host.draggingMut && host.canvas) host.canvas.style.cursor = '';
-  host.draggingMut = false;
+  if (host.dragging && host.canvas) host.canvas.style.cursor = '';
+  host.dragging = false;
   // 壳在 MOVE 超阈值时抢走手势，DOWN 已透传给 WebView——
   // 兜底再清一次，避免抚摸按下态或 jsInteracting 残留。
   host.cancelInteraction();

@@ -94,6 +94,7 @@ export interface LauncherPositionHost {
   getStaticBounds(): StaticBounds | null;
   getShownStageRectCss(): BoxRect;
   readCanvasRect(): BoxRect;
+  markLauncherRectDirty?(): void;
 }
 
 /** 聊天入口逐帧钉在角色脚底并随缩放档位等比缩放。 */
@@ -108,24 +109,36 @@ export function positionChatLauncher(host: LauncherPositionHost, canvasRect?: Bo
   const feetCss = rect.top + rect.height / 2 - b.minY * s;
   const bottom = Math.max(4, Math.round(window.innerHeight - feetCss + host.launcherGapCss));
   const left = Math.round(rect.left + rect.width / 2);
+  let layoutChanged = false;
   if (bottom !== host.launcherBottomCss || left !== host.launcherLeftCss) {
     host.launcherBottomCss = bottom;
     host.launcherLeftCss = left;
     launcher.style.bottom = `${bottom}px`;
     launcher.style.left = `${left}px`;
+    layoutChanged = true;
   }
   const k = Math.round(Math.min(1.6, Math.max(0.7, rect.height / (675 * host.windowMarginRatio))) * 1000) / 1000;
   if (k !== host.launcherScaleK) {
     host.launcherScaleK = k;
     launcher.style.setProperty('--launcher-k', String(k));
+    layoutChanged = true;
   }
   // 带文字的按钮约 70px（未缩放）：人物剪影宽装不下时收成圆形图标按钮，避免按钮比人还宽。
   const compact = rect.width / host.renderMarginRatio < 76 * k;
-  if (compact !== launcher.classList.contains('compact')) launcher.classList.toggle('compact', compact);
+  if (compact !== launcher.classList.contains('compact')) {
+    launcher.classList.toggle('compact', compact);
+    layoutChanged = true;
+  }
+  if (layoutChanged) host.markLauncherRectDirty?.();
 }
 
-/** 模型 → backing-store 像素：渲染与命中反解共享同一变换。 */
-export function computeModelViewportTransform(opts: {
+export interface ModelViewportTransform {
+  scale: number;
+  originX: number;
+  originY: number;
+}
+
+export interface ModelViewportTransformOpts {
   wrapWindow: boolean;
   platform: PlatformKind;
   chatViewOpen: boolean;
@@ -142,23 +155,26 @@ export function computeModelViewportTransform(opts: {
   renderMarginRatio: number;
   tweenCss: number | null;
   getStaticBounds: () => StaticBounds;
-}): { scale: number; originX: number; originY: number } {
+}
+
+/** 模型 → backing-store 像素：渲染与命中反解共享同一变换。 */
+export function computeModelViewportTransform(opts: ModelViewportTransformOpts): ModelViewportTransform {
   if (opts.wrapWindow) {
-    const base = {
-      scale: opts.contentScaleCss * opts.dpr,
-      originX: (opts.originCssX - opts.appliedRectX) * opts.dpr,
-      originY: (opts.originCssY - opts.appliedRectY) * opts.dpr,
-    };
+    const baseScale = opts.contentScaleCss * opts.dpr;
+    const baseOriginX = (opts.originCssX - opts.appliedRectX) * opts.dpr;
+    const baseOriginY = (opts.originCssY - opts.appliedRectY) * opts.dpr;
     // 悬浮窗缩放补间：外窗已一次给足终点尺寸，角色在窗内以静态脚底为锚过渡。
-    if (opts.tweenCss == null || opts.contentScaleCss <= 0) return base;
+    if (opts.tweenCss == null || opts.contentScaleCss <= 0) {
+      return { scale: baseScale, originX: baseOriginX, originY: baseOriginY };
+    }
     const k = opts.tweenCss / opts.contentScaleCss;
     const b = opts.getStaticBounds();
-    const footX = base.originX + ((b.minX + b.maxX) / 2) * base.scale;
-    const footY = base.originY - b.minY * base.scale;
+    const footX = baseOriginX + ((b.minX + b.maxX) / 2) * baseScale;
+    const footY = baseOriginY - b.minY * baseScale;
     return {
-      scale: base.scale * k,
-      originX: footX + (base.originX - footX) * k,
-      originY: footY + (base.originY - footY) * k,
+      scale: baseScale * k,
+      originX: footX + (baseOriginX - footX) * k,
+      originY: footY + (baseOriginY - footY) * k,
     };
   }
   // 包围盒适配，与 native SetupModelMatrix/Render 的布局口径一致。
@@ -168,7 +184,9 @@ export function computeModelViewportTransform(opts: {
   const natural = fitH / opts.renderMarginRatio / opts.boundsH;
   const originX = opts.canvasWidth / 2;
   const originY = opts.canvasHeight / 2;
-  if (opts.tweenCss == null || natural <= 0) return { scale: natural, originX, originY };
+  if (opts.tweenCss == null || natural <= 0) {
+    return { scale: natural, originX, originY };
+  }
   // 以静态脚底为锚缩放（缓冲坐标未镜像；镜像是画布 CSS 翻转）：脚底不动，角色向上生长/收缩。
   const k = opts.tweenCss * opts.dpr / natural;
   const b = opts.getStaticBounds();
@@ -181,8 +199,13 @@ export function computeModelViewportTransform(opts: {
   };
 }
 
-/** 拖拽/弹球运动产生的惯性风力平滑结算，驱动头发与裙摆物理。 */
-export function stepDragPhysicsWind(opts: {
+export interface DragPhysicsWindState {
+  windX: number;
+  windY: number;
+  active: boolean;
+}
+
+export interface DragPhysicsWindOpts {
   dt: number;
   reduceMotion: boolean;
   mirror: boolean;
@@ -190,9 +213,12 @@ export function stepDragPhysicsWind(opts: {
   nativeDragging: boolean;
   lift: LiftPose | undefined;
   pinball: PinballPhysics | undefined;
-  state: { windX: number; windY: number; active: boolean };
+  state: DragPhysicsWindState;
   setPhysicsWind: ((wx: number, wy: number) => void) | undefined;
-}): void {
+}
+
+/** 拖拽/弹球运动产生的惯性风力平滑结算，驱动头发与裙摆物理。 */
+export function stepDragPhysicsWind(opts: DragPhysicsWindOpts): void {
   const { dt, reduceMotion, mirror, dragging, nativeDragging, lift, pinball, state, setPhysicsWind } = opts;
   const pinballMoving = !reduceMotion && !!(pinball?.bouncing);
   const windSourceActive = !reduceMotion && ((lift?.active ?? false) || dragging || nativeDragging || pinballMoving);
