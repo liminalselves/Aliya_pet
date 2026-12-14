@@ -150,11 +150,13 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
                     dialogueBubble?.hide()
                     pinballCatchHud?.hide()
                     web.onPause() // 暂停 WebView 渲染与 JS 定时器
+                    web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, false)
                     evalShellEvent("screen-off")
                 }
 
                 Intent.ACTION_SCREEN_ON -> {
                     screenOff = false
+                    web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                     web.onResume()
                     evalShellEvent("screen-on")
                 }
@@ -199,6 +201,8 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
             }
         }
         web = PetWebViewFactory.create(this, ShellBridge(this))
+        // 悬浮窗无前台 Activity，显式声明渲染进程为 IMPORTANT，避免系统按后台渲染器降权或回收。
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         web.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) {
                 hitRegionController.applyTouchableRegion()

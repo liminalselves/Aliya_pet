@@ -33,10 +33,12 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
             private set
     }
 
-    private lateinit var web: WebView
+    private var web: WebView? = null
     private lateinit var root: FrameLayout
     private lateinit var menuBtn: android.widget.ImageButton
     private var loader: View? = null
+    private val hideLoaderTask = Runnable { hideLoader() }
+    private val releaseBgWebTask = Runnable { releaseBackgroundWeb() }
     private val pages = mutableListOf<WebView>()
     private var pendingOverlay = false
     private var menuHost: FrameLayout? = null
@@ -89,12 +91,6 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
         exitRequested = false
         val density = resources.displayMetrics.density
         root = FrameLayout(this)
-        web = createWebView()
-        root.addView(web, FrameLayout.LayoutParams(-1, -1))
-        loader = createLoader()
-        root.addView(loader, FrameLayout.LayoutParams(-1, -1))
-        // 兜底：前端异常未上报 pet-ready 时也不能永远盖住页面（启动故障提示在网页里）。
-        root.postDelayed({ hideLoader() }, LOADER_TIMEOUT_MS)
         menuBtn = android.widget.ImageButton(this).apply {
             setImageResource(R.drawable.ic_menu_dots)
             scaleType = android.widget.ImageView.ScaleType.CENTER
@@ -110,9 +106,7 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
             topMargin = (10 * density).roundToInt()
             marginEnd = (12 * density).roundToInt()
         })
-        // 菜单键在遮罩之上：启动期间先藏起，与角色一起随遮罩淡出出现。
-        menuBtn.alpha = 0f
-        menuBtn.isEnabled = false
+        attachMainWeb()
         setContentView(root)
         buildMenuSheet()
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -143,6 +137,10 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
                     return
                 }
                 val current = pages.lastOrNull() ?: web
+                if (current == null) {
+                    if (pages.isNotEmpty()) closePage() else moveTaskToBack(true)
+                    return
+                }
                 current.evaluateJavascript("""
                     (() => {
                         const dialog = document.querySelector('dialog[open]');
@@ -157,7 +155,6 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
                 }
             }
         })
-        web.loadUrl(PetWebViewFactory.PET_URL)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
         }
@@ -187,7 +184,48 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
         return box
     }
 
+    /** 创建并挂载主界面 WebView 与启动遮罩（位于 menuBtn 之下）。 */
+    private fun attachMainWeb() {
+        if (web != null) return
+        val view = createWebView()
+        view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        web = view
+        root.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
+        loader?.let {
+            it.animate().cancel()
+            root.removeView(it)
+        }
+        val mask = createLoader()
+        loader = mask
+        root.addView(mask, 1, FrameLayout.LayoutParams(-1, -1))
+        // 菜单键在遮罩之上：启动期间先藏起，与角色一起随遮罩淡出出现。
+        menuBtn.animate().cancel()
+        menuBtn.alpha = 0f
+        menuBtn.isEnabled = false
+        // 兜底：前端异常未上报 pet-ready 时也不能永远盖住页面（启动故障提示在网页里）。
+        root.removeCallbacks(hideLoaderTask)
+        root.postDelayed(hideLoaderTask, LOADER_TIMEOUT_MS)
+        view.loadUrl(PetWebViewFactory.PET_URL)
+    }
+
+    /** 进入悬浮窗后释放后台主界面的重资源 Live2D WebView，降低常驻内存与切大 App 时的换页卡顿。 */
+    private fun releaseBackgroundWeb() {
+        if (isForeground || isFinishing || isDestroyed || isChangingConfigurations) return
+        if (fileCallback != null || downloadBytes != null || pendingOverlay || pages.isNotEmpty()) return
+        val view = web ?: return
+        web = null
+        root.removeCallbacks(hideLoaderTask)
+        loader?.let {
+            it.animate().cancel()
+            root.removeView(it)
+        }
+        loader = null
+        root.removeView(view)
+        view.destroy()
+    }
+
     private fun hideLoader() {
+        root.removeCallbacks(hideLoaderTask)
         val view = loader ?: return
         loader = null
         view.animate().alpha(0f).setDuration(PAGE_IN_MS)
@@ -241,14 +279,17 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
         super.onStart()
         isForeground = true
         exitRequested = false
+        root.removeCallbacks(releaseBgWebTask)
         PetOverlayService.stop(this)
+        if (web == null) attachMainWeb()
+        web?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
     }
 
     override fun onResume() {
         super.onResume()
-        web.onResume()
-        web.evaluateJavascript("window.__pet?.onShellEvent('resume')", null)
-        (pages.lastOrNull() ?: web).let {
+        web?.onResume()
+        web?.evaluateJavascript("window.__pet?.onShellEvent('resume')", null)
+        (pages.lastOrNull() ?: web)?.let {
             it.onResume()
             it.evaluateJavascript("window.dispatchEvent(new Event('focus'))", null)
         }
@@ -259,11 +300,14 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
         isForeground = false
         // 退后台时菜单直接收起（不播动画），回来不残留半透明遮罩。
         if (menuOpen) { menuSheet?.animate()?.cancel(); menuSheet?.translationY = (menuSheet?.height ?: 0).toFloat(); finishMenuHidden() }
-        web.evaluateJavascript("window.__pet?.onShellEvent('pause')", null)
-        web.onPause()
+        web?.evaluateJavascript("window.__pet?.onShellEvent('pause')", null)
+        web?.onPause()
+        web?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, false)
         pages.forEach { it.onPause() }
         if (!exitRequested && !isChangingConfigurations && ShellPrefs.getOverlayOnExit(this) && Settings.canDrawOverlays(this)) {
             PetOverlayService.start(this)
+            root.removeCallbacks(releaseBgWebTask)
+            root.postDelayed(releaseBgWebTask, BG_WEB_RELEASE_MS)
         }
     }
 
@@ -274,12 +318,17 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
     }
 
     override fun onDestroy() {
+        root.removeCallbacks(releaseBgWebTask)
+        root.removeCallbacks(hideLoaderTask)
         fileCallback?.onReceiveValue(null)
         fileCallback = null
         pages.forEach { root.removeView(it); it.destroy() }
         pages.clear()
-        root.removeView(web)
-        web.destroy()
+        web?.let {
+            root.removeView(it)
+            it.destroy()
+        }
+        web = null
         super.onDestroy()
     }
 
@@ -308,7 +357,7 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
             .withEndAction {
                 if (pages.lastOrNull() !== page) return@withEndAction
                 // 首个辅助页盖住的是桌宠：停掉它的渲染循环，否则 WebGL 在不可见的页面下继续 30fps 空转。
-                if (current == null) web.evaluateJavascript("window.__pet?.onShellEvent('covered')", null)
+                if (current == null) web?.evaluateJavascript("window.__pet?.onShellEvent('covered')", null)
                 current?.visibility = View.INVISIBLE
                 current?.onPause()
             }
@@ -318,11 +367,11 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
     private fun closePage(animate: Boolean = true) {
         val page = pages.removeLastOrNull() ?: return
         val current = pages.lastOrNull() ?: web
-        if (pages.isEmpty()) web.evaluateJavascript("window.__pet?.onShellEvent('uncovered')", null)
-        current.visibility = View.VISIBLE
-        current.onResume()
-        current.requestFocus()
-        current.evaluateJavascript("window.dispatchEvent(new Event('focus'))", null)
+        if (pages.isEmpty()) web?.evaluateJavascript("window.__pet?.onShellEvent('uncovered')", null)
+        current?.visibility = View.VISIBLE
+        current?.onResume()
+        current?.requestFocus()
+        current?.evaluateJavascript("window.dispatchEvent(new Event('focus'))", null)
         if (pages.isEmpty()) showMenuButton()
         val finish = { root.removeView(page); page.destroy() }
         if (!animate) { page.animate().cancel(); finish(); return }
@@ -468,10 +517,10 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
         ShellPrefs.setPetDisplay(this, PetDisplaySettings.normalized(opacity, fullClickThrough))
     }
     override fun notifySettings(json: String) {
-        web.evaluateJavascript("window.__applySettingsFromAndroid?.(($json))", null)
+        web?.evaluateJavascript("window.__applySettingsFromAndroid?.(($json))", null)
     }
     override fun notifyPetAction(json: String) {
-        web.evaluateJavascript("window.__pet?.onShellAction($json)", null)
+        web?.evaluateJavascript("window.__pet?.onShellAction($json)", null)
     }
 
     override fun saveDownload(name: String, mime: String, base64: String) {
@@ -495,7 +544,7 @@ class MainActivity : AppCompatActivity(), ShellBridge.Host {
             "open-main" -> closeAllPages()
             "open-chat" -> {
                 closeAllPages()
-                web.evaluateJavascript("window.__pet?.onShellAction({action:'open-chat'})", null)
+                web?.evaluateJavascript("window.__pet?.onShellAction({action:'open-chat'})", null)
             }
             "open-records" -> openPage(PetWebViewFactory.RECORDS_URL)
             "open-settings" -> openPage(PetWebViewFactory.SETTINGS_URL)
@@ -518,6 +567,7 @@ private const val MENU_IN_MS = 280L
 private const val MENU_OUT_MS = 200L
 private const val MENU_SCRIM_ALPHA = 0.35f
 private const val LOADER_TIMEOUT_MS = 15_000L
+private const val BG_WEB_RELEASE_MS = 1_500L
 
 object ShellBridgeHostDefaults {
     fun openUrl(ctx: android.content.Context, url: String) {

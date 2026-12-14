@@ -31,6 +31,7 @@ internal class OverlayHitRegionController(
     @Volatile
     private var passThrough = false
 
+    @Volatile
     var displaySettings: PetDisplaySettings = PetDisplaySettings()
         private set
 
@@ -165,10 +166,11 @@ internal class OverlayHitRegionController(
         val bytes = ByteArray(data.length) { if (data[it] == '1') 1 else 0 }
         val mask = HitMask(cols, rows, bytes)
         hitMask = mask
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33 && !displaySettings.ignoresTouch) {
             getWebView()?.post {
-                // 只应用最新掩码，避免 JavaBridge 连续上报时旧任务覆盖新剪影。
-                if (hitMask === mask) applyTouchableRegion()
+                // 只应用最新掩码，避免 JavaBridge 连续上报时旧任务覆盖新剪影；
+                // 完全穿透期间窗口已由 updateDisplaySettings 下发空区域，无需重复重建。
+                if (hitMask === mask && !displaySettings.ignoresTouch) applyTouchableRegion()
             }
         }
     }

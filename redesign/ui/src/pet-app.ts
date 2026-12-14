@@ -330,9 +330,12 @@ export class PetApp {
   private _hitMaskData: Uint8Array = new Uint8Array(0);
   private _hitMaskScratch: Uint8Array = new Uint8Array(0);
   private _hitMaskVersion = 0;
+  private _hitMaskCols = 0;
   private _hitMaskRows = 0;
   private _hitMaskLastMs = 0;
   private _hitMaskSentMs = 0;
+  private _hitMaskEmptyMs: number | null = null;
+  private _hitMaskPendingRest = false;
   private _hitMaskGeometry = '';
   private _hitMaskSend: ((args: Record<string, unknown>) => void) | null = null;
   private _hitMaskInteracting = false;
@@ -2342,6 +2345,8 @@ export class PetApp {
    * 首帧，再多等一帧让合成器把它呈现出来；遮罩淡出时角色与 UI 同时可见。
    */
   private _checkFirstFrameShown(): void {
+    // 着色器尚未完成异步加载时 drawModel 输出空白，等着色器就绪后再确认首帧上屏。
+    if (this._model?.isShaderLoaded === false) return;
     const gl = this._gl;
     if (!this._firstFrameFence) {
       this._firstFrameFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -2396,13 +2401,12 @@ export class PetApp {
     const interval = this._frameIntervalMs(now);
     const wait = interval > 0 ? this._lastFrameTime + interval - now - PetApp._frameWakeLeadMs : 0;
     // 弹球弹跳中直连 rAF 对齐原生刷新率，不经 setTimeout 避免定时器抖动掉帧。
-    const due = interval <= 0 || wait > 1;
     const run = () => {
       this._frameTimerId = null;
       this._frameRafId = requestAnimationFrame((t) => {
         this._frameRafId = null;
         this._frameQueued = false;
-        this._frame(t, due);
+        this._frame(t);
       });
     };
     if (interval > 0 && wait > 1) this._frameTimerId = setTimeout(run, wait); else run();
@@ -2418,10 +2422,10 @@ export class PetApp {
       this._scheduleFrame();
     }
   }
-  /** 定时器提前醒来的余量（ms）：覆盖定时器抖动与一个高刷屏的 vsync 间隔。 */
-  private static readonly _frameWakeLeadMs = 6;
+  /** 定时器提前醒来的余量（ms）：覆盖移动端定时器抖动与一个高刷屏 vsync 间隔，交由 rAF 精准对齐节拍。 */
+  private static readonly _frameWakeLeadMs = 10;
 
-  private _frame(t: number, due = false): void {
+  private _frame(t: number): void {
     if (!this._running || this._paused || this._covered) return;
 
     let dt: number;
@@ -2436,17 +2440,21 @@ export class PetApp {
       // 画内缩放与互动（拖动/抚摸/点击反应）期间临时升到 60fps，跟手更顺；
       // 结束后回到常规上限。省电模式下互动也不升帧。
       const minInterval = this._frameIntervalMs(t);
-      // 节奏由下方 _lastFrameTime 累加维持，定时器提前醒来接收也不会抬高平均帧率。
-      if (!due && t - this._lastFrameTime < minInterval - 1) {
+      // 定时器提前醒来时若距目标节拍还差超过 2ms，继续挂到下一场 vsync，避免 49.8ms/16.7ms 锯齿跳帧。
+      if (this._lastFrameTime > 0 && t - this._lastFrameTime < minInterval - 2) {
         this._scheduleFrame();
         return;
       }
-      // 帧间隔累积推进；长时间欠采样（切后台回来）时重置锚点
+      const elapsedSec = this._lastFrameTime > 0 && t > this._lastFrameTime
+        ? (t - this._lastFrameTime) / 1000
+        : (minInterval / 1000);
+      // 按真实经过时间推进（上限 100ms 防止物理发散），偶发掉帧时不出现慢放顿挫。
+      dt = Math.min(0.1, Math.max((minInterval / 1000) * 0.5, elapsedSec));
+      // 帧间隔累积推进；欠采样超 1.5 帧时直接对齐当前 vsync，避免下一帧追赶产生短帧抖动。
       this._lastFrameTime += minInterval;
-      if (t - this._lastFrameTime > minInterval * 2) {
+      if (t - this._lastFrameTime > minInterval * 1.5 || this._lastFrameTime > t + minInterval) {
         this._lastFrameTime = t;
       }
-      dt = minInterval / 1000;
     }
     // 舞台矩形与画布尺寸在渲染帧内同步：重置缓冲后立即重绘，合成器永远拿不到空帧。
     // 整帧共享同一份画布矩形快照（稳态零 getBoundingClientRect，变化时仅读一次），消除写读交替回流。
@@ -2800,8 +2808,13 @@ export class PetApp {
       get canvas() { return app._canvas; },
       get mirror() { return app._settings.mirror; },
       get modelReady() { return Boolean(app._model?.isReady()); },
+      get shadersReady() { return app._model?.isShaderLoaded !== false; },
       get skipSampling() { return app._dragging || app._nativeDragging || Boolean(app._pinball?.bouncing); },
       get interactionBusy() { return app._dragging || Boolean(app._interaction?.isBusy); },
+      get actionPlaying() { return Boolean(app._model?.isActionPlaying); },
+      get catEarTransitioning() { return Boolean(app._model?.isCatEarTransitioning); },
+      get fullClickThrough() { return app._fullClickThrough; },
+      get catEarsVisible() { return app._catEarsVisible !== false; },
       get winPhysX() { return app._winPhysX; },
       get winPhysY() { return app._winPhysY; },
       get scaleFactor() { return app._scaleFactor; },
@@ -2832,12 +2845,18 @@ export class PetApp {
       set hitMaskScratch(v) { app._hitMaskScratch = v; },
       get hitMaskVersion() { return app._hitMaskVersion; },
       set hitMaskVersion(v) { app._hitMaskVersion = v; },
+      get hitMaskCols() { return app._hitMaskCols; },
+      set hitMaskCols(v) { app._hitMaskCols = v; },
       get hitMaskRows() { return app._hitMaskRows; },
       set hitMaskRows(v) { app._hitMaskRows = v; },
       get hitMaskLastMs() { return app._hitMaskLastMs; },
       set hitMaskLastMs(v) { app._hitMaskLastMs = v; },
       get hitMaskSentMs() { return app._hitMaskSentMs; },
       set hitMaskSentMs(v) { app._hitMaskSentMs = v; },
+      get hitMaskEmptyMs() { return app._hitMaskEmptyMs; },
+      set hitMaskEmptyMs(v) { app._hitMaskEmptyMs = v ?? null; },
+      get hitMaskPendingRest() { return app._hitMaskPendingRest; },
+      set hitMaskPendingRest(v) { app._hitMaskPendingRest = v; },
       get hitMaskGeometry() { return app._hitMaskGeometry; },
       set hitMaskGeometry(v) { app._hitMaskGeometry = v; },
       get hitMaskRect() { return app._hitMaskRect; },
@@ -2938,6 +2957,7 @@ export class PetApp {
   private _maskOpaqueAt(e: PointerEvent): boolean {
     const r = this._hitMaskRect?.width > 0 ? this._hitMaskRect
       : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-    return isMaskOpaqueAtPoint(e.clientX, e.clientY, this._hitMaskData, PetApp._hitMaskCols, this._hitMaskRows, r);
+    const cols = this._hitMaskCols > 0 ? this._hitMaskCols : PetApp._hitMaskCols;
+    return isMaskOpaqueAtPoint(e.clientX, e.clientY, this._hitMaskData, cols, this._hitMaskRows, r);
   }
 }

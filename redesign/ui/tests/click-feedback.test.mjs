@@ -960,3 +960,155 @@ test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓�
   assert.equal(typeof sentPayloads[1].dataBits, 'string', '首次失败后下次心跳必须补传完整 dataBits');
   assert.equal(sentPayloads[2].dataBits, undefined, '成功后再发同版本才走 0 字节心跳');
 });
+
+test('Android 悬浮窗 hitMask：自适应分辨率，着色器/空帧保护，静置与自动动作零 GPU 回读，结构性变化即时刷新', () => {
+  let now = 0;
+  let reads = 0;
+  let mode = 'empty'; // 'empty' | 'right' | 'left' | 'top'
+  const androidMasks = [];
+  const win = { innerWidth: 150, innerHeight: 200, addEventListener() {} };
+  const { PetApp } = load('pet-app', {
+    './settings': load('settings'),
+    './platform': {
+      platform: 'android',
+      isTouchDevice: true,
+      androidShell: () => ({
+        setHitMask: (cols, rows, data) => androidMasks.push({ cols, rows, data }),
+      }),
+    },
+  }, { performance: { now: () => now }, window: win });
+
+  const maskCanvas = { width: 0, height: 0 };
+  const ctx = {
+    clearRect() {}, save() {}, restore() {}, translate() {}, scale() {}, drawImage() {}, fillRect() {},
+    getImageData(_x, _y, w, h) {
+      reads++;
+      const data = new Uint8ClampedArray(w * h * 4);
+      if (mode === 'right') {
+        for (let row = 0; row < h; row++) {
+          for (let col = Math.floor(w / 2); col < w; col++) data[(row * w + col) * 4 + 3] = 255;
+        }
+      } else if (mode === 'left') {
+        for (let row = 0; row < h; row++) {
+          for (let col = 0; col < Math.floor(w / 2); col++) data[(row * w + col) * 4 + 3] = 255;
+        }
+      } else if (mode === 'top') {
+        for (let row = 0; row < Math.floor(h / 2); row++) {
+          for (let col = 0; col < w; col++) data[(row * w + col) * 4 + 3] = 255;
+        }
+      }
+      return { data };
+    },
+  };
+  let actionPlaying = false;
+  let catEarTransitioning = false;
+  let shaderLoaded = false;
+  const app = Object.assign(Object.create(PetApp.prototype), {
+    _wrapWindow: true,
+    _scaleFactor: 3,
+    _winPhysX: 0,
+    _winPhysY: 0,
+    _settings: { mirror: false },
+    _catEarsVisible: true,
+    _fullClickThrough: false,
+    _activePointerId: null,
+    _dragging: false,
+    _nativeDragging: false,
+    _model: {
+      isReady: () => true,
+      get isShaderLoaded() { return shaderLoaded; },
+      get isActionPlaying() { return actionPlaying; },
+      get isCatEarTransitioning() { return catEarTransitioning; },
+    },
+    _canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 150, height: 200 }) },
+    _hitMaskCanvas: maskCanvas,
+    _hitMaskCtx: ctx,
+    _hitMaskData: new Uint8Array(0),
+    _hitMaskScratch: new Uint8Array(0),
+    _hitMaskVersion: 0,
+    _hitMaskCols: 0,
+    _hitMaskRows: 0,
+    _hitMaskLastMs: 0,
+    _hitMaskSentMs: 0,
+    _hitMaskEmptyMs: null,
+    _hitMaskPendingRest: false,
+    _hitMaskGeometry: '',
+    _hitMaskRect: { left: 0, top: 0, width: 0, height: 0 },
+    _hitMaskInteracting: false,
+    _hitMaskSend: null,
+  });
+
+  // 0) 着色器尚未加载完成时不回读也不下发空掩码；若着色器就绪但采到全透明空帧，同样拒收并在短退避后自动补采
+  now = 20; app._maybeSendHitMask();
+  assert.equal(reads, 0, '着色器未就绪时跳过 GPU 回读');
+  assert.equal(androidMasks.length, 0);
+  shaderLoaded = true;
+  now = 40; app._maybeSendHitMask();
+  assert.equal(reads, 1, '着色器就绪后首次尝试采样');
+  assert.equal(androidMasks.length, 0, '采到全透明空帧不得下发空掩码清空 TouchableRegion');
+  now = 80; app._maybeSendHitMask();
+  assert.equal(reads, 1, '空帧短退避窗口内不高频重试');
+
+  // 1) 真实画面绘制出来后，按 3 CSS px/格自适应为 50x67（而非小窗过采样的 96x128）
+  mode = 'right';
+  now = 160; app._maybeSendHitMask();
+  assert.equal(reads, 2);
+  assert.equal(androidMasks.length, 1);
+  assert.equal(androidMasks[0].cols, 50);
+  assert.equal(androidMasks[0].rows, 67);
+  assert.equal(app._maskOpaqueAt({ clientX: 30, clientY: 100 }), false, '左半透明区应按 50 列判为穿透');
+  assert.equal(app._maskOpaqueAt({ clientX: 120, clientY: 100 }), true, '右半不透明区应按 50 列判为命中');
+
+  // 2) 静置待机、自动动作播放、手指互动、原生拖动期间均保持零 GPU 回读（窗口本地坐标自动随窗移动）
+  for (let t = 400; t <= 4000; t += 300) {
+    now = t;
+    actionPlaying = t >= 1000 && t <= 2200;
+    app._activePointerId = t >= 2500 && t <= 2800 ? 1 : null;
+    app._nativeDragging = t >= 3100 && t <= 3400;
+    app._maybeSendHitMask();
+  }
+  actionPlaying = false; app._activePointerId = null; app._nativeDragging = false;
+  now = 4300; app._maybeSendHitMask();
+  assert.equal(reads, 2, '静置、自动动作、互动与拖动均不得触发同步 GPU 回读');
+  assert.equal(androidMasks.length, 1, '无结构变化时不得重复重建 TouchableRegion');
+
+  // 3) 镜像翻转在动作中途触发：先立即采一次，动作结束后再补采一次干净静息轮廓，随后归零
+  actionPlaying = true;
+  mode = 'left';
+  app._settings.mirror = true;
+  now = 5000; app._maybeSendHitMask();
+  assert.equal(reads, 3, '镜像翻转立即重采');
+  assert.equal(androidMasks.length, 2);
+  now = 5400; app._maybeSendHitMask();
+  assert.equal(reads, 3, '动作进行中不再反复回读');
+  actionPlaying = false;
+  mode = 'top';
+  now = 6000; app._maybeSendHitMask();
+  assert.equal(reads, 4, '动作结束后补采一次静息轮廓');
+  assert.equal(androidMasks.length, 3);
+  now = 7000; app._maybeSendHitMask();
+  assert.equal(reads, 4, '补采后恢复零回读');
+
+  // 4) 猫耳开关触发淡变：淡变结束后自动补采一次最终轮廓
+  app._catEarsVisible = false;
+  catEarTransitioning = true;
+  now = 8000; app._maybeSendHitMask();
+  const afterEarStart = reads;
+  now = 8100; app._maybeSendHitMask();
+  assert.equal(reads, afterEarStart, '淡变中途不重复回读');
+  catEarTransitioning = false;
+  mode = 'right';
+  now = 8400; app._maybeSendHitMask();
+  assert.equal(reads, afterEarStart + 1, '猫耳淡变完成后补采最终轮廓');
+
+  // 5) 完全穿透期间跳过回读；穿透期间若发生结构变化，关闭穿透后立即补采
+  const beforeCt = reads;
+  app._fullClickThrough = true;
+  app._settings.mirror = false;
+  now = 9000; app._maybeSendHitMask();
+  assert.equal(reads, beforeCt, '完全穿透期间跳过回读');
+  app._fullClickThrough = false;
+  mode = 'left';
+  now = 9300; app._maybeSendHitMask();
+  assert.equal(reads, beforeCt + 1, '关闭穿透后检测到期间镜像变更，立刻补采');
+});

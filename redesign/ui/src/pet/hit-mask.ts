@@ -77,10 +77,13 @@ export function sampleAlphaMask(
   prevRows: number,
   rows: number,
   scratchIn: Uint8Array | null
-): { scratch: Uint8Array; samePixels: boolean } {
+): { scratch: Uint8Array; samePixels: boolean; opaqueCount: number } {
   const scratch = scratchIn && scratchIn.length === total ? scratchIn : new Uint8Array(total);
+  let opaqueCount = 0;
   for (let i = 0; i < total; i++) {
-    scratch[i] = rgba[i * 4 + 3] > alphaThreshold ? 1 : 0;
+    const opaque = rgba[i * 4 + 3] > alphaThreshold ? 1 : 0;
+    scratch[i] = opaque;
+    opaqueCount += opaque;
   }
   let samePixels = rows === prevRows && prevData.length === total;
   if (samePixels) {
@@ -91,7 +94,7 @@ export function sampleAlphaMask(
       }
     }
   }
-  return { scratch, samePixels };
+  return { scratch, samePixels, opaqueCount };
 }
 
 /** 回退掩码命中查询：画布不可读时按缓存网格判定点位是否不透明。 */

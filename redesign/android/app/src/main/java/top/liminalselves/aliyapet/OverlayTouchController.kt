@@ -213,14 +213,17 @@ internal class OverlayTouchController(
                 }
 
                 MotionEvent.ACTION_OUTSIDE -> {
-                    // 窗外触摸（桌面任意处点按）：上报前端，角色视线跟到触点
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastOutsideTouchMs > 120) {
-                        lastOutsideTouchMs = now
-                        val d = getDensity()
-                        val xCss = ev.rawX / d
-                        val yCss = ev.rawY / d
-                        evalJs("window.__pet && window.__pet.onOutsideTouch && window.__pet.onOutsideTouch(${jsNum(xCss)}, ${jsNum(yCss)});")
+                    // Android 12+ 隐私保护下窗外触摸常脱敏为 (0, 0)，直接过滤避免操作其他 App 时反复唤醒 WebView JS。
+                    if (ev.rawX != 0f || ev.rawY != 0f) {
+                        // 窗外触摸（桌面任意处点按）：上报前端，角色视线跟到触点
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastOutsideTouchMs > 120) {
+                            lastOutsideTouchMs = now
+                            val d = getDensity()
+                            val xCss = ev.rawX / d
+                            val yCss = ev.rawY / d
+                            evalJs("window.__pet && window.__pet.onOutsideTouch && window.__pet.onOutsideTouch(${jsNum(xCss)}, ${jsNum(yCss)});")
+                        }
                     }
                     false
                 }
