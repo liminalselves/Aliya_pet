@@ -91,6 +91,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::GWLP_HWNDPARENT;
         #[cfg(target_pointer_width = "64")]
         use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
@@ -112,6 +115,15 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     return Err(std::io::Error::from_raw_os_error(error as i32).into());
                 }
             }
+            // chat 内部自绘 .shell-enter / .shell-exit 动效；关闭系统 DWM 默认显隐淡入，
+            // 避免打开时先把旧合成表面淡入再与页面入场叠加跳变。
+            let disabled: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                chat_hwnd.0 as _,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&disabled as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
     #[cfg(not(windows))]

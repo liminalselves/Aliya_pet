@@ -391,9 +391,8 @@ pub fn setup(app: &AppHandle) {
     }
 }
 
-/// 带开窗动效地显示并聚焦预创建窗口。
+/// 带开窗动效地显示并聚焦预创建窗口（调用方已在发送打开事件前完成 `memory::resume_window`）。
 pub fn show_window_animated(app: &AppHandle, win: &WebviewWindow) {
-    crate::memory::resume_window(win);
     #[cfg(windows)]
     {
         show_window_animated_win(app, win);

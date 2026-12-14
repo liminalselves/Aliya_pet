@@ -47,31 +47,41 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) cardBg?.refreshAuto();
 });
 
-view.setOpen(true);
+// 桌面端预创建隐藏窗保持 isOpen=false，静默完成会话恢复；等原生窗口真正打开再展开视图，
+// 避免隐藏态里把 .gal-panel 设为可见并触发退场计时器残留加载占位。
+if (platform !== 'tauri') view.setOpen(true);
 view.start();
 if (platform === 'tauri') {
   const { invoke } = await import('@tauri-apps/api/core');
   const { emitTo, listen } = await import('@tauri-apps/api/event');
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
   // 原生窗口开关是权威状态：× 会让 ChatView 进入关闭态，下一次原生 show
   // 必须同步恢复，否则只会露出内嵌模式的备用小按钮。
   // chat-state 会随 busy/typing 变化全量重播，只在 open 跳变时动作；
-  // 窗口重现时视图本就在打开态（boot 已 setOpen(true)），走 playEnter 补入场动画。
+  // 若已处于打开态（如记录页重播提前 setOpen(true)），走 playEnter 补入场动画。
   let windowOpen = false;
   const relayHitMask = startHitMaskRelay(() => windowOpen);
+  const applyWindowOpen = (open: boolean) => {
+    if (open === windowOpen) return;
+    windowOpen = open;
+    windowOpenState = windowOpen;
+    syncBackground();
+    if (windowOpen) cardBg?.refreshAuto();
+    if (view.isOpen !== open) view.setOpen(open);
+    else if (open) { view.playEnter(); view.focusInput(); }
+    // 隐藏期间轮询暂停，重新出现时立即补报一次掩码（窗口可能已随桌宠移动）。
+    if (open) relayHitMask();
+  };
   await listen<PetSettings>('settings-changed', e => {
     if (e.payload && typeof e.payload === 'object') syncBackground(e.payload);
   });
   await listen<{ open: boolean }>('chat-state', e => {
-    if (e.payload.open === windowOpen) return;
-    windowOpen = e.payload.open;
-    windowOpenState = windowOpen;
-    syncBackground();
-    if (windowOpen) cardBg?.refreshAuto();
-    if (view.isOpen !== e.payload.open) view.setOpen(e.payload.open);
-    else if (e.payload.open) { view.playEnter(); view.focusInput(); }
-    // 隐藏期间轮询暂停，重新出现时立即补报一次掩码（窗口可能已随桌宠移动）。
-    if (e.payload.open) relayHitMask();
+    applyWindowOpen(Boolean(e.payload?.open));
   });
+  // 兜底：若启动极早期 show_chat 抢在监听安装前完成，按当前原生可见性补对齐。
+  if (await getCurrentWindow().isVisible().catch(() => false)) {
+    applyWindowOpen(true);
+  }
   // 表演提示经壳广播（chat-cue 全局事件），保证 pet 即使未聚焦也能收到。
   controller.onCue = cue => { void invoke('send_chat_cue', { cue }).catch(() => {}); };
   controller.onCancelPerformance = () => { void emitTo('pet', 'chat-cancel', {}); };

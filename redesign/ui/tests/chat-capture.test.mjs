@@ -23,13 +23,13 @@ function pixels(width = 2, height = 1) {
 const image = name => new File(['image'], name, { type: 'image/png' });
 
 // Real ChatView constructor, event handlers and async methods; only browser/native/network boundaries are stubbed.
-function harness({ reducedMotion = true } = {}) {
+function harness({ reducedMotion = true, hidden = false } = {}) {
   const elements = new Map(), timers = new Map(), windowEvents = new Map();
   const captures = [], encodings = [], calls = [], revoked = [], urls = [], sent = [], uploads = [], toasts = [];
   let nextTimer = 0;
   class Element {
     constructor(selector = '') {
-      this.children = []; this.value = ''; this.textContent = ''; this.hidden = false;
+      this.children = []; this.innerHTML = ''; this.value = ''; this.textContent = ''; this.hidden = false;
       this.disabled = false; this.readOnly = false; this.dataset = {}; this.events = new Map();
       this.offsetWidth = 320; this.offsetHeight = 64; this.scrollHeight = 64;
       const classes = new Set(selector.split(/[ .]/).filter(Boolean));
@@ -54,7 +54,7 @@ function harness({ reducedMotion = true } = {}) {
     }
     click() { if (!this.disabled) this.dispatch('click'); }
     append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(...nodes) { this.children = nodes; }
+    replaceChildren(...nodes) { this.children = nodes; if (!nodes.length) this.innerHTML = ''; }
     setAttribute() {}
     focus() { document.activeElement = this; this.onfocus?.(); }
     blur() { document.activeElement = null; this.onblur?.(); }
@@ -64,7 +64,7 @@ function harness({ reducedMotion = true } = {}) {
     return elements.get(selector);
   };
   const document = {
-    body: new Element('body'), activeElement: null,
+    body: new Element('body'), activeElement: null, hidden,
     createElement(tag) {
       if (tag !== 'canvas') return new Element(tag);
       return { width: 0, height: 0, getContext: () => ({ putImageData() {}, drawImage() {} }),
@@ -123,7 +123,7 @@ function harness({ reducedMotion = true } = {}) {
     encodings[index].callback(blob); await flush(); return blob;
   };
   const windowEvent = async (name, event = {}) => { for (const fn of windowEvents.get(name) ?? []) fn(event); await flush(); };
-  return { view, get, controller, storage, captures, encodings, calls, revoked, urls, sent, uploads, timers, toasts,
+  return { view, get, document, controller, storage, captures, encodings, calls, revoked, urls, sent, uploads, timers, toasts,
     capture, encode, finish, windowEvent,
     runTimer(ms) { for (const [id, timer] of [...timers]) if (timer.ms === ms) { timers.delete(id); timer.fn(); } },
   };
@@ -335,4 +335,41 @@ test('设置页切换当前会话后，ChatView 响应 storage/focus 事件自�
   assert.equal(h.view.activeSession.id, 's3');
   assert.equal(h.view.activeSession.name, '星舰夜话');
   assert.equal(h.get('.session-pill').textContent, '星舰夜话');
+});
+
+test('隐藏窗口或未展开态完成 enterSession 时不挂 .leaving、不残留加载文案', async () => {
+  // 场景 1：文档处于隐藏态（如后台预创建窗），即使面板曾可见也跳过 150ms 退出动画直接隐藏并清空。
+  const hiddenDoc = harness({ reducedMotion: false, hidden: true });
+  hiddenDoc.timers.clear();
+  hiddenDoc.get('.gal-panel').hidden = false;
+  await hiddenDoc.view.enterSession({ id: 's2', name: '后台恢复', characterId: 'aliya' });
+  assert.equal(hiddenDoc.get('.gal-panel').hidden, true);
+  assert.equal(hiddenDoc.get('.gal-panel').classList.contains('leaving'), false);
+  assert.equal(hiddenDoc.get('.gal-content').innerHTML, '');
+  assert.equal(hiddenDoc.timers.size, 0);
+
+  // 场景 2：视图关闭态静默恢复会话，随后打开窗口只露输入框、不闪出旧加载面板。
+  const closed = harness({ reducedMotion: false, hidden: false });
+  closed.view.setOpen(false);
+  await closed.view.enterSession({ id: 's3', name: '静默恢复', characterId: 'aliya' });
+  assert.equal(closed.get('.gal-panel').hidden, true);
+  assert.equal(closed.get('.gal-content').innerHTML, '');
+  closed.view.setOpen(true);
+  assert.equal(closed.get('.gal-panel').hidden, true);
+  assert.equal(closed.get('.gal-panel').classList.contains('leaving'), false);
+  assert.equal(closed.get('.chat-composer').hidden, false);
+});
+
+test('playEnter 会先结算残留 .leaving 并清空加载占位，避免与 .shell-enter 同帧叠加', async () => {
+  const h = harness({ reducedMotion: false, hidden: false });
+  h.get('.gal-panel').hidden = false;
+  await h.view.enterSession({ id: 's2', name: '可见切换', characterId: 'aliya' });
+  assert.equal(h.get('.gal-panel').classList.contains('leaving'), true);
+  assert.equal(h.get('.gal-panel').hidden, false);
+
+  h.view.playEnter();
+  assert.equal(h.get('.gal-panel').classList.contains('leaving'), false);
+  assert.equal(h.get('.gal-panel').hidden, true);
+  assert.equal(h.get('.gal-content').innerHTML, '');
+  assert.equal(h.get('.chat-shell').classList.contains('shell-enter'), true);
 });

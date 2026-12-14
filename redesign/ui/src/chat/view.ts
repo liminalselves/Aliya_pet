@@ -85,6 +85,8 @@ export class ChatView {
   private autoScroll = true;
   /** 面板收起动画计时器：动画结束才补 hidden；重新展示前必须取消。 */
   private leaveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 面板收起落定时是否清空内容区（用于清除「正在打开会话」等加载占位残留）。 */
+  private clearContentOnLeave = false;
   /** 整体入场一次性 class 的摘除计时器（关→开跳变时由 playEnter 挂上）。 */
   private enterTimer: ReturnType<typeof setTimeout> | null = null;
   /** 整体退出动画计时器：播完才真正 setOpen(false)/关窗；重开前必须取消。 */
@@ -313,7 +315,8 @@ export class ChatView {
   get panelVisible(): boolean { return this.isOpen && !this.panel.hidden; }
   hitRects(): DOMRect[] { return (this.isOpen ? [this.panel, this.composer] : [this.get('.chat-launcher')]).map(e => e.getBoundingClientRect()).filter(r => r.width && r.height); }
   setOpen(open: boolean): void {
-    this.cancelLeave();
+    const clearPending = this.clearContentOnLeave;
+    this.settleLeave(false);
     if (open) this.cancelExit();
     const wasOpen = this.isOpen;
     if (!open) {
@@ -331,7 +334,10 @@ export class ChatView {
     // 在过渡帧撕裂（面板方角底边悬空），是用户视频的闪烁源之一。
     this.composer.hidden = !open;
     this.panel.hidden = !open || (this.screen === 'ready' && !this.historyVisible);
-    if (this.panel.hidden) this.panel.style.animation = '';
+    if (this.panel.hidden) {
+      this.panel.style.animation = '';
+      if (clearPending && !this.replyActive && !this.historyVisible) this.content.replaceChildren();
+    }
     // 独立窗口打开即聚焦，点完「聊天」按钮直接可以打字；内嵌模式不抢软键盘。
     this.focusInput();
     document.body.classList.toggle('chat-open', open);
@@ -355,6 +361,8 @@ export class ChatView {
    * 彼时 isOpen 已是 true，走不到 setOpen 的跳变分支）。
    */
   playEnter(): void {
+    // 防止残留的 .gal-panel.leaving 与 .shell-enter 同帧叠加（.leaving 特异性更高）。
+    if (this.panel.classList.contains('leaving')) this.settleLeave(true);
     this.focusInput();
     if (!this.isOpen || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const shell = this.get('.chat-shell');
@@ -389,7 +397,8 @@ export class ChatView {
     const shell = this.get('.chat-shell');
     if (this.isOpen && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       this.cancelShellEnter();
-      this.cancelLeave();
+      if (this.panel.classList.contains('leaving')) this.settleLeave(true);
+      else this.settleLeave(false);
       shell.classList.add('shell-exit');
       this.exitTimer = setTimeout(() => {
         this.exitTimer = null;
@@ -472,9 +481,27 @@ export class ChatView {
     this.updateHint();
     this.updateLayoutMode();
   }
+  /** 静默结算收起态（不反向浮回）：用于关窗、入场前清理或 setOpen 接管可见性。 */
+  private settleLeave(hideNow: boolean): void {
+    if (this.leaveTimer) { clearTimeout(this.leaveTimer); this.leaveTimer = null; }
+    const shouldClear = this.clearContentOnLeave;
+    this.clearContentOnLeave = false;
+    const wasLeaving = this.panel.classList.contains('leaving');
+    if (wasLeaving) {
+      this.panel.classList.remove('leaving');
+      this.panel.style.animation = '';
+    }
+    if (hideNow && (wasLeaving || !this.panel.hidden)) {
+      this.panel.hidden = true;
+      if (shouldClear && !this.replyActive && !this.historyVisible) this.content.replaceChildren();
+      if (!this.replyActive) this.unlockPanel();
+      this.updateLayoutMode();
+    }
+  }
   /** 取消未播完的收起动画：面板重新展示前必须撤销 leaving 态与补 hidden 的计时器。 */
   private cancelLeave(): void {
     if (this.leaveTimer) { clearTimeout(this.leaveTimer); this.leaveTimer = null; }
+    this.clearContentOnLeave = false;
     if (!this.panel.classList.contains('leaving')) return;
     // 淡出到一半被新内容打断：从当前不透明度/位移接着浮回。直接摘 class 会让 CSS 入场
     // 动画从 0 重播（0.7→0 闪一下）；内联 animation:none 挡住它，直到下一次收起再撤掉。
@@ -499,19 +526,40 @@ export class ChatView {
   /**
    * 面板收起分两步：先播退出动画（chat.css .leaving），锁高保持到动画结束，
    * 再补 hidden 解锁。输入框底锚不动，面板只在原地下沉淡出。
+   * 窗口隐藏、视图未打开或开启减少动态时跳过动画直隐，避免后台节流导致 .leaving 残留。
    */
-  private hidePanelAnimated(): void {
-    if (this.panel.hidden || this.panel.classList.contains('leaving')) return;
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { this.panel.hidden = true; this.unlockPanel(); this.updateLayoutMode(); return; }
+  private hidePanelAnimated(clearContent = false): void {
+    const finish = (shouldClear: boolean) => {
+      this.panel.classList.remove('leaving');
+      this.panel.hidden = true;
+      if (shouldClear && !this.replyActive && !this.historyVisible) this.content.replaceChildren();
+      if (!this.replyActive) this.unlockPanel();
+      this.updateLayoutMode();
+    };
+    if (this.panel.hidden) {
+      if (clearContent && !this.replyActive && !this.historyVisible) this.content.replaceChildren();
+      return;
+    }
+    if (this.panel.classList.contains('leaving')) {
+      if (clearContent) this.clearContentOnLeave = true;
+      return;
+    }
+    const hiddenDoc = typeof document !== 'undefined' && Boolean(document.hidden);
+    if (!this.isOpen || hiddenDoc || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      this.stopMorph();
+      this.panel.style.animation = '';
+      finish(clearContent);
+      return;
+    }
     this.stopMorph();
     this.panel.style.animation = '';
+    this.clearContentOnLeave = clearContent;
     this.panel.classList.add('leaving');
     this.leaveTimer = setTimeout(() => {
       this.leaveTimer = null;
-      this.panel.classList.remove('leaving');
-      this.panel.hidden = true;
-      if (!this.replyActive) this.unlockPanel();
-      this.updateLayoutMode();
+      const shouldClear = this.clearContentOnLeave;
+      this.clearContentOnLeave = false;
+      finish(shouldClear);
     }, 150);
   }
   /** 根据面板/输入框可见性切换布局态（Android 回复卡限高依赖 data-chat-layout）。 */
@@ -692,9 +740,9 @@ export class ChatView {
       this.lastAnswer = this.controller.latest?.id ?? '';
       this.screen = 'ready'; this.historyVisible = false;
       this.status.textContent = ''; this.syncComposerState();
-      // 会话面板两步退出（同 hideReply）：淡出期间窗口保持原高，播完单步收缩；
-      // 直接 hidden 会让「正在打开会话……」凭空消失一帧（用户视频的闪烁帧）。
-      this.hidePanelAnimated();
+      // 会话面板两步退出（同 hideReply）：淡出期间窗口保持原高，播完单步收缩并清理加载占位；
+      // 隐藏态/减少动态下直接收起并清空，避免「正在打开会话」残留到下次打开。
+      this.hidePanelAnimated(true);
       this.updateLayoutMode();
       this.focusInput();
       // 存 id+名称：名称供设置主菜单「当前会话」展示。

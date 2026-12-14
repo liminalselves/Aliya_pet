@@ -1,18 +1,58 @@
-//! Windows 内存占用治理：隐藏预创建 WebView2 窗口挂起/降内存目标 + 主进程工作集修剪。
+//! Windows 内存占用治理：隐藏预创建 WebView2 窗口分层降内存/挂起 + 主进程工作集修剪。
 //!
-//! 预创建窗口（settings / records / update / chat / pendant）在隐藏态若保持活跃，
-//! 会常驻大量 V8 堆、GPU 合成表面与一次性冷初始化页。本模块在窗口隐藏时切换
-//! WebView2 至低内存模式并调用 `TrySuspend`，在再次显示前同步 `Resume`，
-//! 并在隐藏/启动落定后请求系统修剪主进程冷工作集，不改变任何功能与窗口状态。
+//! 预创建窗口按使用特征分为两类，避免一刀切挂起破坏低延迟打开与后台保活：
+//! - `chat` / `settings`（高频交互或带托管控制台 iframe 预热保活）：隐藏时仅切
+//!   `SetMemoryUsageTargetLevel(LOW)`，不关闭可见合成、不调用 `TrySuspend`，
+//!   显示前恢复 `NORMAL`；
+//! - `records` / `update` / `pendant`（低频/无后台保活）：隐藏时关闭可见合成并调用
+//!   `TrySuspend`（由 WebView2 自动切换低内存目标，不混用 `SetMemoryUsageTargetLevel`），
+//!   显示前按先 `Resume()` 后 `SetIsVisible(true)` 顺序唤醒，非 UI 线程调用时同步等待落定。
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 
-/// 启动后可按可见性挂起的预创建辅助窗口（不含主桌宠 pet）。
+/// 启动后可按可见性降内存/挂起的预创建辅助窗口（不含主桌宠 pet）。
 const AUX_WINDOWS: &[&str] = &["settings", "records", "update", "chat", "pendant"];
 
-/// 将隐藏窗口对应的 WebView2 切到低内存目标、关闭可见合成并尝试挂起渲染进程。
-/// 若窗口当前仍可见则直接跳过，避免误挂起用户正在交互的界面。
+/// 预创建辅助窗口在隐藏态的内存治理档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowSleepPolicy {
+    /// 仅切低内存目标：保留 JS 定时器、合成表面与外部保活连接（chat / settings）。
+    LowMemoryOnly,
+    /// 关闭可见合成并 TrySuspend：由 WebView2 自行接管低内存目标（records / update / pendant）。
+    Suspend,
+}
+
+/// 按窗口标签返回对应的隐藏态内存治理策略。
+pub(crate) fn sleep_policy(label: &str) -> Option<WindowSleepPolicy> {
+    match label {
+        "chat" | "settings" => Some(WindowSleepPolicy::LowMemoryOnly),
+        "records" | "update" | "pendant" => Some(WindowSleepPolicy::Suspend),
+        _ => None,
+    }
+}
+
+/// 判断当前线程是否就是目标窗口所属的 Win32 UI 线程。
+/// 在 UI 线程上不可同步等待 `with_webview`（同属事件队列会死锁），非 UI 线程则可安全等待唤醒落定。
+#[cfg(windows)]
+fn is_window_ui_thread(win: &WebviewWindow) -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let Ok(hwnd) = win.hwnd() else {
+        return false;
+    };
+    unsafe {
+        let win_tid = GetWindowThreadProcessId(hwnd.0 as _, std::ptr::null_mut());
+        win_tid != 0 && win_tid == GetCurrentThreadId()
+    }
+}
+
+/// 将隐藏窗口对应的 WebView2 按分层策略降内存或挂起。
+/// 若窗口当前仍可见则直接跳过，避免误作用于用户正在交互的界面。
 pub fn suspend_window(win: &WebviewWindow) {
+    let Some(policy) = sleep_policy(win.label()) else {
+        return;
+    };
     if win.is_visible().unwrap_or(true) {
         return;
     }
@@ -20,58 +60,106 @@ pub fn suspend_window(win: &WebviewWindow) {
     {
         use webview2_com::{
             Microsoft::Web::WebView2::Win32::{
-                ICoreWebView2_19, ICoreWebView2_3,
-                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
             },
             TrySuspendCompletedHandler,
         };
         use windows_core::Interface;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
-        let _ = win.with_webview(|wv| unsafe {
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = wv19.SetMemoryUsageTargetLevel(
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-                    );
-                }
-                if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                    let _ = wv3.TrySuspend(&handler);
-                }
+        let hwnd_val = win.hwnd().ok().map(|h| h.0 as isize);
+        let _ = win.with_webview(move |wv| unsafe {
+            // 派发到主线程期间窗口若已重新显示，立即放弃降内存/挂起，避免与打开竞态。
+            if hwnd_val.is_some_and(|h| IsWindowVisible(h as _) != 0) {
+                return;
             }
-        });
-    }
-}
-
-/// 显示窗口前立即恢复 WebView2 可见合成、解除挂起并切回正常内存目标。
-pub fn resume_window(win: &WebviewWindow) {
-    #[cfg(windows)]
-    {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, ICoreWebView2_3,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use windows_core::Interface;
-
-        let _ = win.with_webview(|wv| unsafe {
             let controller = wv.controller();
-            let _ = controller.SetIsVisible(true);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = wv19.SetMemoryUsageTargetLevel(
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                    );
+            match policy {
+                WindowSleepPolicy::LowMemoryOnly => {
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                            let _ = wv19.SetMemoryUsageTargetLevel(
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                            );
+                        }
+                    }
                 }
-                if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                    let _ = wv3.Resume();
+                WindowSleepPolicy::Suspend => {
+                    let _ = controller.SetIsVisible(false);
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                            let handler =
+                                TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                            let _ = wv3.TrySuspend(&handler);
+                        }
+                    }
                 }
             }
         });
     }
     #[cfg(not(windows))]
-    let _ = win;
+    let _ = policy;
+}
+
+/// 显示窗口前按分层策略恢复 WebView2（`LowMemoryOnly` 恢复 NORMAL，`Suspend` 先 Resume 再恢复可见合成）。
+/// 非 UI 线程调用时同步等待主线程执行完成（限时兜底），避免 `show()` / 事件广播抢跑。
+pub fn resume_window(win: &WebviewWindow) {
+    let Some(policy) = sleep_policy(win.label()) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+
+        let on_ui_thread = is_window_ui_thread(win);
+        let (tx, rx) = if on_ui_thread {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            (Some(tx), Some(rx))
+        };
+
+        let dispatched = win.with_webview(move |wv| {
+            unsafe {
+                let controller = wv.controller();
+                match policy {
+                    WindowSleepPolicy::LowMemoryOnly => {
+                        if let Ok(core) = controller.CoreWebView2() {
+                            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                                let _ = wv19.SetMemoryUsageTargetLevel(
+                                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                                );
+                            }
+                        }
+                    }
+                    WindowSleepPolicy::Suspend => {
+                        if let Ok(core) = controller.CoreWebView2() {
+                            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                                let _ = wv3.Resume();
+                            }
+                        }
+                        let _ = controller.SetIsVisible(true);
+                    }
+                }
+            }
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+        });
+
+        if dispatched.is_ok() {
+            if let Some(rx) = rx {
+                let _ = rx.recv_timeout(Duration::from_millis(500));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (win, policy);
 }
 
 /// 提示 Windows 内存管理器把主进程中不再活跃的冷初始化页移出活跃工作集。
@@ -135,4 +223,26 @@ pub fn wake_pendant(app: AppHandle) {
 #[tauri::command]
 pub fn sleep_pendant(app: AppHandle) {
     schedule_suspend_window(&app, "pendant", 250);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_policy_keeps_chat_and_settings_alive_while_suspending_cold_windows() {
+        assert_eq!(sleep_policy("chat"), Some(WindowSleepPolicy::LowMemoryOnly));
+        assert_eq!(sleep_policy("settings"), Some(WindowSleepPolicy::LowMemoryOnly));
+        assert_eq!(sleep_policy("records"), Some(WindowSleepPolicy::Suspend));
+        assert_eq!(sleep_policy("update"), Some(WindowSleepPolicy::Suspend));
+        assert_eq!(sleep_policy("pendant"), Some(WindowSleepPolicy::Suspend));
+        assert_eq!(sleep_policy("pet"), None);
+    }
+
+    #[test]
+    fn aux_windows_all_have_explicit_sleep_policy() {
+        for &label in AUX_WINDOWS {
+            assert!(sleep_policy(label).is_some(), "缺少策略: {label}");
+        }
+    }
 }
