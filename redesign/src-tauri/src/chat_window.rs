@@ -128,6 +128,7 @@ pub fn on_pet_hidden(app: &AppHandle) {
     if open {
         if let Some(chat) = app.get_webview_window("chat") {
             let _ = chat.hide();
+            crate::memory::schedule_suspend_window(app, "chat", 250);
         }
     }
 }
@@ -143,6 +144,7 @@ pub fn on_pet_shown(app: &AppHandle) {
         return;
     }
     if let Some(chat) = app.get_webview_window("chat") {
+        crate::memory::resume_window(&chat);
         position_chat(app, app.state::<ChatAnchorState>().inner());
         let _ = chat.show();
     }
@@ -282,6 +284,7 @@ pub fn show_chat(
         .ok_or("chat 窗口未预创建")?;
     // 游戏模式下 chat 整窗穿透无法输入：主动打开聊天即退出游戏模式。
     if crate::game_mode() { crate::set_game_mode(&app, false); }
+    crate::memory::resume_window(&win);
     let _ = win.unminimize();
     position_chat(&app, &anchor);
     let _ = win.show();
@@ -297,6 +300,7 @@ pub fn hide_chat(app: AppHandle, runtime: State<ChatRuntimeState>) -> Result<(),
         let _ = w.hide();
     }
     broadcast_open(&app, &runtime, false);
+    crate::memory::schedule_suspend_window(&app, "chat", 250);
     Ok(())
 }
 

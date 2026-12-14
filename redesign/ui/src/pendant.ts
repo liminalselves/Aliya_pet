@@ -24,6 +24,9 @@ const WIND_TAU_SECONDS = 0.08;
 const stage = document.getElementById('stage')!;
 const glCanvas = document.createElement('canvas');
 const ropeCanvas = document.createElement('canvas');
+// 默认关闭时保持 1×1，不占用全屏高 DPI 帧缓冲；首次开启吊坠才创建 WebGL2/2D 上下文。
+glCanvas.width = glCanvas.height = 1;
+ropeCanvas.width = ropeCanvas.height = 1;
 // 绳子画布在下、人物在上：系在身体中心的那段绳子被身体挡住，只露出身体外的部分。
 for (const c of [ropeCanvas, glCanvas]) {
   c.style.position = 'absolute';
@@ -32,8 +35,10 @@ for (const c of [ropeCanvas, glCanvas]) {
   c.style.height = '100%';
   stage.appendChild(c);
 }
-const gl = glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true }) as WebGL2RenderingContext | null;
-const ctx2d = ropeCanvas.getContext('2d')!;
+let gl: WebGL2RenderingContext | null = null;
+let ctx2d: CanvasRenderingContext2D | null = null;
+let cubismReady = false;
+let projection: CubismMatrix44 | null = null;
 
 let settings: PetSettings = loadSettings();
 let model: PetModel | null = null;
@@ -185,6 +190,7 @@ function anchorLookTarget(): [number, number] {
 
 /** 绳子：两端分别是指针尾部与人物头顶的系绳顶点，中间是 Verlet 链的平滑折线。 */
 function drawRope(toLocal: (x: number, y: number) => number[]): void {
+  if (!ctx2d) return;
   ctx2d.clearRect(0, 0, ropeCanvas.width, ropeCanvas.height);
   const pts = rope.points.map(p => toLocal(p.x, p.y));
   if (pts.length < 2) return;
@@ -212,7 +218,7 @@ function render(): void {
   gl.clearDepth(1.0);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   if (!model?.isReady() || !cursor) {
-    ctx2d.clearRect(0, 0, ropeCanvas.width, ropeCanvas.height);
+    ctx2d?.clearRect(0, 0, ropeCanvas.width, ropeCanvas.height);
     return;
   }
   // 屏幕 CSS 坐标 → 窗口内缓冲像素。
@@ -221,10 +227,11 @@ function render(): void {
   const a = attachPoint();
 
   model.getModelMatrix().setMatrix(pendantMatrix(px, py, physics.angle, a.x, a.y));
-  const projection = new CubismMatrix44();
-  projection.scale(2.0 / glCanvas.width, -2.0 / glCanvas.height);
-  projection.translate(-1.0, 1.0);
-  model.draw(projection);
+  const proj = (projection ??= new CubismMatrix44());
+  proj.loadIdentity?.();
+  proj.scale(2.0 / glCanvas.width, -2.0 / glCanvas.height);
+  proj.translate(-1.0, 1.0);
+  model.draw(proj);
   drawRope(toLocal);
 }
 
@@ -301,24 +308,35 @@ function stop(): void {
   cursor = null;
   windX = windY = 0;
   prevVx = prevVy = 0;
-  // 清掉最后一帧，重新显示时不闪出旧位置。
-  ctx2d.clearRect(0, 0, ropeCanvas.width, ropeCanvas.height);
+  // 清掉最后一帧并把离屏缓冲缩回 1×1，关闭吊坠后立刻释放全屏后备显存与内存。
+  ctx2d?.clearRect(0, 0, ropeCanvas.width, ropeCanvas.height);
   if (gl && !gl.isContextLost()) {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
+  glCanvas.width = glCanvas.height = 1;
+  ropeCanvas.width = ropeCanvas.height = 1;
 }
 
-/** 首次开启时才加载模型：默认关闭，窗口预创建但不占模型与贴图内存。 */
+/** 首次开启时才初始化 WebGL2、CubismFramework 与模型：默认关闭时零显存与模型占用。 */
 let loading: Promise<void> | null = null;
 function ensureModel(): Promise<void> {
   loading ??= (async () => {
+    gl ??= glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true }) as WebGL2RenderingContext | null;
+    if (!gl) throw new Error('WebGL2 初始化失败');
+    ctx2d ??= ropeCanvas.getContext('2d');
+    if (!cubismReady) {
+      while (!coreReady()) await new Promise(r => setTimeout(r, 50));
+      CubismFramework.startUp();
+      CubismFramework.initialize();
+      cubismReady = true;
+    }
     const url = '/live2d/aliya/aliya.model3.json';
     const buffer = await (await fetch(url)).arrayBuffer();
     const m = new PetModel();
     await m.loadFromSetting(buffer, buffer.byteLength, url.substring(0, url.lastIndexOf('/') + 1), {
-      gl: gl!,
-      frameBuffer: gl!.getParameter(gl!.FRAMEBUFFER_BINDING),
+      gl,
+      frameBuffer: gl.getParameter(gl.FRAMEBUFFER_BINDING),
       shaderPath: '/shaders/',
     });
     // 猫耳与黑框眼镜显隐跟主桌宠一致。
@@ -332,6 +350,12 @@ function ensureModel(): Promise<void> {
     throw error;
   });
   return loading;
+}
+
+function notifySleep(): void {
+  void import('@tauri-apps/api/core')
+    .then(m => m.invoke('sleep_pendant'))
+    .catch(() => {});
 }
 
 /** 按设置显示/隐藏吊坠并调整窗口大小。 */
@@ -356,13 +380,14 @@ async function applySettings(s: PetSettings): Promise<void> {
         if (epoch !== visibilityEpoch) return;
         stage.classList?.remove('hiding');
         stop();
-        void tauriWindow?.hide().catch(() => {});
+        void tauriWindow?.hide().then(notifySleep).catch(() => {});
       }, 160);
       return;
     }
     stage.classList?.remove('visible', 'hiding');
     stop();
     await tauriWindow.hide().catch(() => {});
+    notifySleep();
     return;
   }
   model.setCatEarsVisible(s.showCatEars);
@@ -377,11 +402,6 @@ async function applySettings(s: PetSettings): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  if (!gl) throw new Error('WebGL2 初始化失败');
-  while (!coreReady()) await new Promise(r => setTimeout(r, 50));
-  CubismFramework.startUp();
-  CubismFramework.initialize();
-
   const winMod = await import('@tauri-apps/api/window');
   tauriWindow = winMod.getCurrentWindow();
   const ev = await import('@tauri-apps/api/event');

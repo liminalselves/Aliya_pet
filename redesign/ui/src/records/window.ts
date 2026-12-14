@@ -495,8 +495,9 @@ const recordsBg = shellEl
   })
   : null;
 let recordsBgKey = '';
+let recordsOpened = platform !== 'tauri';
 const syncRecordsBackground = (s: PetSettings = loadSettings()) => {
-  if (!recordsBg) return;
+  if (!recordsBg || !recordsOpened) return;
   const key = `${s.chatBackground}:${s.chatBackgroundRev ?? 0}:${s.chatBackgroundDim}`;
   if (key !== recordsBgKey) {
     recordsBgKey = key;
@@ -504,7 +505,7 @@ const syncRecordsBackground = (s: PetSettings = loadSettings()) => {
   }
   recordsBg.setStill(document.hidden || !!s.batterySaver);
 };
-syncRecordsBackground();
+if (recordsOpened) syncRecordsBackground();
 window.addEventListener('storage', () => syncRecordsBackground());
 window.addEventListener('focus', () => {
   syncRecordsBackground();
@@ -536,6 +537,7 @@ if (platform === 'tauri') {
     if (e.payload && typeof e.payload === 'object') syncRecordsBackground(e.payload);
   });
   await listen('records-open', () => {
+    recordsOpened = true;
     syncRecordsBackground();
     recordsBg?.refreshAuto();
     // Windows 桌面端已由壳侧播放整窗淡入上浮，不再叠加壳级 opacity 淡入避免双重发暗。

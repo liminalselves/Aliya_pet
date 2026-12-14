@@ -26,6 +26,8 @@ const cardBg = panel
 let bgKey = '';
 const syncBackground = (s: PetSettings = loadSettings()) => {
   if (!cardBg) return;
+  // 桌面隐藏预创建窗口尚未打开前不提前解码背景图片与构建场景 DOM。
+  if (platform === 'tauri' && !windowOpenState && !bgKey) return;
   const key = `${s.chatBackground}:${s.chatBackgroundRev ?? 0}:${s.chatBackgroundDim}`;
   if (key !== bgKey) {
     bgKey = key;
@@ -34,7 +36,7 @@ const syncBackground = (s: PetSettings = loadSettings()) => {
   cardBg.setStill(document.hidden || !!s.batterySaver || (platform === 'tauri' && !windowOpenState));
 };
 let windowOpenState = false;
-syncBackground();
+if (platform !== 'tauri') syncBackground();
 window.addEventListener('storage', () => syncBackground());
 window.addEventListener('focus', () => {
   syncBackground();

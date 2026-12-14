@@ -393,6 +393,7 @@ pub fn setup(app: &AppHandle) {
 
 /// 带开窗动效地显示并聚焦预创建窗口。
 pub fn show_window_animated(app: &AppHandle, win: &WebviewWindow) {
+    crate::memory::resume_window(win);
     #[cfg(windows)]
     {
         show_window_animated_win(app, win);
@@ -640,6 +641,8 @@ fn hide_window_animated_win(app: &AppHandle, win: &WebviewWindow) {
             }
             SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
         }
+        crate::memory::suspend_window(win);
+        crate::memory::trim_process_working_set();
         return;
     }
 
@@ -811,6 +814,8 @@ fn spawn_anim_loop(
                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                             );
                         }
+                        crate::memory::suspend_window(&win);
+                        crate::memory::trim_process_working_set();
                     }
                 }
             }

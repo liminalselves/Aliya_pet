@@ -18,9 +18,13 @@ tauri-plugin-updater = "2.14.1"
 # + 聊天窗口手动截屏（Gdi）+ 单实例命名事件（Threading，CreateEventW 需 Security）
 # + 游戏模式全局快捷键（RegisterHotKey，KeyboardAndMouse）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_System_Registry", "Win32_Security"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Memory", "Win32_Security"] }
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [profile.release]
 panic = "abort"
 lto = true
 opt-level = 3
+codegen-units = 1
+strip = "symbols"

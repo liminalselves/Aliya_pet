@@ -11,7 +11,7 @@ function load(name, imports = {}, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (['./embed', '../embed'].includes(id) ? EMBED : {}), console,
+  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (['./embed', '../embed'].includes(id) ? EMBED : id.startsWith('./pet/') ? load(id.slice(2), imports, globals) : name.startsWith('pet/') && id.startsWith('./') ? load(`pet/${id.slice(2)}`, imports, globals) : {}), console,
     setTimeout, clearTimeout, performance, ...globals });
   return exports;
 }

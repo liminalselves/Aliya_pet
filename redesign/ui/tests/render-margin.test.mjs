@@ -60,7 +60,8 @@ const appCode = ts.transpileModule(readFileSync(resolve(uiRoot, 'src/pet-app.ts'
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
 }).outputText;
 vm.runInContext(`(function(require, exports) {\n${appCode}\n})`, context)(id =>
-  id.startsWith('@framework/') ? load(resolve(frameworkRoot, `${id.slice(11)}.ts`)) : {}, appModule.exports);
+  id.startsWith('@framework/') ? load(resolve(frameworkRoot, `${id.slice(11)}.ts`))
+  : id.startsWith('./pet/') ? load(resolve(uiRoot, `src/${id.slice(2)}.ts`)) : {}, appModule.exports);
 const { PetApp } = appModule.exports;
 
 test('新动作×全部表情×极端注视及动作切换的正式Core顶点均保留5%渲染安全带', async () => {

@@ -24,7 +24,7 @@ let catalogCache=null;
 const CATALOG=()=>catalogCache??=load('catalog');
 function load(name,imports={},globals={}){
  const code=ts.transpileModule(readFileSync(new URL(`src/${name}.ts`,root),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2021}}).outputText;
- const exports={};vm.runInNewContext(code,{exports,require:id=>imports[id]??(['./embed','../embed'].includes(id)?EMBED:['./config','../msk/config'].includes(id)?loadMskConfig():/(^|\/)catalog$/.test(id)?CATALOG():{}),console,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){},performance,AbortController,DOMException,...globals});return exports;
+ const exports={};vm.runInNewContext(code,{exports,require:id=>imports[id]??(['./embed','../embed'].includes(id)?EMBED:['./config','../msk/config'].includes(id)?loadMskConfig():/(^|\/)catalog$/.test(id)?CATALOG():id.startsWith('./pet/')?load(id.slice(2),imports,globals):name.startsWith('pet/')&&id.startsWith('./')?load(`pet/${id.slice(2)}`,imports,globals):{}),console,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){},performance,AbortController,DOMException,...globals});return exports;
 }
 const {GazeController}=load('gaze');
 const newActionNames=['cheerful_bounce','shy_sway','point_out','puff','kiss','sob','deadpan','look_around','daydream','notice'];
