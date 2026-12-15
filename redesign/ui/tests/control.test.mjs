@@ -43,7 +43,7 @@ test('control protocol verifies both origin and frame, rotates tokens and destro
     window: { addEventListener: (_, cb) => listeners.add(cb), removeEventListener: (_, cb) => listeners.delete(cb) },
     setTimeout: cb => { timers.add(cb); return cb; }, clearTimeout: cb => timers.delete(cb),
   });
-  assert.equal(Object.keys(CONTROL_PANELS).length, 8);
+  assert.equal(Object.keys(CONTROL_PANELS).length, 9);
   const control = new AgentControlFrame({ append() {} }, 'session/1', 'memory', () => 'secret', event => events.push(event));
   assert.equal(iframe.src, 'http://127.0.0.1:3000/agents/embed/session%2F1/memory');
   assert.ok(!iframe.src.includes('secret'));

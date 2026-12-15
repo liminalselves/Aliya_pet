@@ -137,7 +137,7 @@ Aliya 角色与文风 ID 仍采用 `msk/client.ts` 的固定值，本地数据�
 设置窗口在 Tauri 启动时隐藏预创建，关闭只隐藏复用，避免 Windows 命令线程动态
 创建第二个 WebView2 的死锁问题。抽屉不进入贴附桌宠的聊天窗，因此不改变其尺寸
 和跟随规则。
-提供模型、生图、主动消息、记忆、世界书、规则、对话风格、会话八个面板。
+提供模型、生图、主动消息、记忆、世界书、规则、表情包、对话风格、会话九个面板。
 
 协议权威来源：`C:/Users/35581/Desktop/misskey/docs/agent-control-embed.md`。
 宿主实现位于 `msk/control.ts`、`control-drawer.ts` 与 `control-bridge.ts`：
