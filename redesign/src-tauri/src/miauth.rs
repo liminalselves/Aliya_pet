@@ -141,6 +141,7 @@ enum ConnResult {
 }
 
 fn serve_connection(stream: &mut TcpStream, expected_session: &str) -> ConnResult {
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
     let head = match read_request_head(stream) {
         Ok(head) => head,
         Err(_) => {
@@ -266,24 +267,37 @@ pub fn classify_request(head: &str, expected_session: &str) -> RequestOutcome {
 }
 
 /// 有界读取 HTTP 头部：读到空行（CRLFCRLF，容忍 LFLF）为止；
+/// 以 `READ_TIMEOUT` 作为整条连接的总截止时间，防止慢速分包（Slowloris）长期占住单线程监听循环。
 /// 超过字节上限或读取超时返回 Err。EOF 早停按已有内容解析。
 pub fn read_request_head(stream: &mut TcpStream) -> std::io::Result<String> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    read_request_head_with_timeout(stream, READ_TIMEOUT)
+}
+
+fn read_request_head_with_timeout(stream: &mut TcpStream, timeout: Duration) -> std::io::Result<String> {
+    let deadline = Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
         if find_header_end(&buf).is_some() {
             break;
         }
-        if buf.len() > MAX_HEADER_BYTES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request head deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_HEADER_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "request head too large",
             ));
-        }
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            break;
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -481,5 +495,31 @@ Host: x
         let junk = vec![b'a'; MAX_HEADER_BYTES + 1024];
         client.write_all(&junk).unwrap();
         assert!(read_request_head(&mut server).is_err());
+    }
+
+    #[test]
+    fn read_request_head_enforces_total_deadline_against_slowloris() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            // 每 40ms 发 1 字节，若仅设单次读超时会被无限拖延；总截止时间 120ms 必须超时退出。
+            for _ in 0..8 {
+                if client.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let err = read_request_head_with_timeout(&mut server, Duration::from_millis(120)).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop(server);
+        let _ = sender.join();
     }
 }

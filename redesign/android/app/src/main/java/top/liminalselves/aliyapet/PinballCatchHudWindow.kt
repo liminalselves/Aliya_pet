@@ -32,6 +32,7 @@ import kotlin.math.roundToInt
 internal class PinballCatchHudWindow(
     private val context: Context,
     private val wm: WindowManager,
+    private val maximumObscuringOpacity: Float? = null,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val density get() = context.resources.displayMetrics.density
@@ -57,7 +58,7 @@ internal class PinballCatchHudWindow(
         PixelFormat.TRANSLUCENT,
     ).apply {
         gravity = Gravity.TOP or Gravity.START
-        alpha = 1f
+        alpha = PetDisplayPolicy.passiveOverlayAlpha(Build.VERSION.SDK_INT, maximumObscuringOpacity)
         title = "Aliya pinball score"
         if (Build.VERSION.SDK_INT >= 28) {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES

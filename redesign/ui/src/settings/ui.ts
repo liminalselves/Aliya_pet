@@ -254,4 +254,96 @@ export function setRowInactive(row: HTMLElement | null, inactive: boolean): void
   });
 }
 
+/** 构造按钮元素的轻量工厂。 */
+export function createActionButton(
+  label: string,
+  onClick?: (button: HTMLButtonElement) => void,
+  extraClass = ''
+): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = extraClass ? `act ${extraClass}` : 'act';
+  btn.textContent = label;
+  if (onClick) btn.addEventListener('click', () => onClick(btn));
+  return btn;
+}
+
+export interface LabeledRowHandle {
+  row: HTMLElement;
+  label: HTMLDivElement;
+  sub: HTMLSpanElement;
+}
+
+/** 创建带标题与副说明的通用行容器，供按钮行、下拉行、步进器等复用。 */
+export function createLabeledRow(
+  parent: HTMLElement,
+  title: string,
+  subText?: string,
+  extraClass = ''
+): LabeledRowHandle {
+  const row = document.createElement('div');
+  row.className = extraClass ? `row ${extraClass}` : 'row';
+  const label = document.createElement('div');
+  label.className = 'label';
+  label.textContent = title;
+  const sub = document.createElement('span');
+  sub.className = 'sub';
+  if (subText !== undefined) {
+    sub.textContent = subText;
+    label.appendChild(sub);
+  }
+  row.appendChild(label);
+  parent.appendChild(row);
+  return { row, label, sub };
+}
+
+/** 创建按钮网格（表演页动作/表情/状态按钮共用）。 */
+export function createActionGrid<T extends { name: string; label: string }>(
+  parent: HTMLElement,
+  items: readonly T[],
+  onClick: (item: T, button: HTMLButtonElement) => void
+): Map<string, HTMLButtonElement> {
+  const grid = document.createElement('div');
+  grid.className = 'grid';
+  const map = new Map<string, HTMLButtonElement>();
+  for (const item of items) {
+    const btn = createActionButton(item.label, (b) => onClick(item, b));
+    map.set(item.name, btn);
+    grid.appendChild(btn);
+  }
+  parent.appendChild(grid);
+  return map;
+}
+
+/** 破坏性操作二次确认：首次点击切换提示并 3 秒内自动复位，第二次才真正执行。 */
+export function armTwoStepButton(
+  button: HTMLButtonElement,
+  confirmLabel: string,
+  onConfirm: () => void
+): void {
+  const idleLabel = button.textContent ?? '';
+  let timer = 0;
+  const disarm = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+    button.dataset.confirm = '';
+    button.textContent = idleLabel;
+    button.classList.remove('confirming');
+  };
+  button.addEventListener('click', () => {
+    if (button.dataset.confirm !== '1') {
+      button.dataset.confirm = '1';
+      button.textContent = confirmLabel;
+      button.classList.add('confirming');
+      if (timer) clearTimeout(timer);
+      timer = window.setTimeout(disarm, 3000);
+      return;
+    }
+    disarm();
+    onConfirm();
+  });
+}
+
 export { hotkeyFromEvent } from '../settings';

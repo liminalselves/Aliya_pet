@@ -493,6 +493,7 @@ export class CubismRenderer_WebGL extends CubismRenderer {
    * @param maskBufferCount バッファの生成数
    */
   public initialize(model: CubismModel, maskBufferCount = 1): void {
+    this.resetCachedBuffers();
     if (model.isUsingMasking()) {
       this._drawableClippingManager = new CubismClippingManager_WebGL(); // クリッピングマスク・バッファ前処理方式を初期化
       this._drawableClippingManager.initializeForDrawable(
@@ -674,6 +675,12 @@ export class CubismRenderer_WebGL extends CubismRenderer {
       uv: (WebGLBuffer = null),
       index: (WebGLBuffer = null)
     };
+    this._drawableBuffers = [];
+    this._quadIndexBuffer = null;
+    this._quadVertexBuffer = null;
+    this._quadUvBuffer = null;
+    this._quadReverseUvBuffer = null;
+    this._drawFrameId = 0;
     this._modelRenderTargets = new Array<CubismOffscreenRenderTarget_WebGL>();
     this._drawableMasks = new Array<CubismRenderTarget_WebGL>();
     this._currentFbo = null;
@@ -706,6 +713,8 @@ export class CubismRenderer_WebGL extends CubismRenderer {
     this.gl.deleteBuffer(this._bufferData.index);
     this._bufferData.index = null;
     this._bufferData = null;
+    this.resetCachedBuffers();
+    this._drawableBuffers = null;
 
     this._textures = null;
 
@@ -761,6 +770,19 @@ export class CubismRenderer_WebGL extends CubismRenderer {
   }
 
   /**
+   * Shaderの読み込みが完了しているか返す
+   */
+  public isShaderLoaded(): boolean {
+    if (this.gl == null) {
+      return false;
+    }
+    return Boolean(
+      CubismShaderManager_WebGL.getInstance().getShader(this.gl)
+        ?._isShaderLoaded
+    );
+  }
+
+  /**
    * Shaderの読み込みを行う
    * @param shaderPath シェーダのパス
    */
@@ -791,6 +813,7 @@ export class CubismRenderer_WebGL extends CubismRenderer {
    * @param shaderPath シェーダのパス
    */
   public doDrawModel(shaderPath: string = null): void {
+    this._drawFrameId++;
     this.loadShaders(shaderPath);
     this.beforeDrawModelRenderTarget();
 
@@ -1376,14 +1399,8 @@ export class CubismRenderer_WebGL extends CubismRenderer {
 
     // ポリゴンメッシュを描画する
     {
-      // インデックスバッファの作成とバインド
-      const indexBuffer = this.gl.createBuffer();
+      const indexBuffer = this.getQuadIndexBuffer();
       this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-      this.gl.bufferData(
-        this.gl.ELEMENT_ARRAY_BUFFER,
-        s_renderTargetIndexArray,
-        this.gl.STATIC_DRAW
-      );
 
       // 描画
       this.gl.drawElements(
@@ -1392,7 +1409,6 @@ export class CubismRenderer_WebGL extends CubismRenderer {
         this.gl.UNSIGNED_SHORT,
         0
       );
-      this.gl.deleteBuffer(indexBuffer);
     }
 
     // 後処理
@@ -1464,14 +1480,8 @@ export class CubismRenderer_WebGL extends CubismRenderer {
     if (
       CubismShaderManager_WebGL.getInstance().getShader(this.gl)._isShaderLoaded
     ) {
-      // インデックスバッファの作成とバインド
-      const indexBuffer = this.gl.createBuffer();
+      const indexBuffer = this.getQuadIndexBuffer();
       this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-      this.gl.bufferData(
-        this.gl.ELEMENT_ARRAY_BUFFER,
-        s_renderTargetIndexArray,
-        this.gl.STATIC_DRAW
-      );
 
       // 描画
       this.gl.drawElements(
@@ -1480,7 +1490,6 @@ export class CubismRenderer_WebGL extends CubismRenderer {
         this.gl.UNSIGNED_SHORT,
         0
       );
-      this.gl.deleteBuffer(indexBuffer);
     }
 
     this.gl.useProgram(null);
@@ -1635,6 +1644,7 @@ export class CubismRenderer_WebGL extends CubismRenderer {
    * glの設定
    */
   public startUp(gl: WebGLRenderingContext | WebGL2RenderingContext): void {
+    this.resetCachedBuffers();
     this.gl = gl;
 
     if (this._drawableClippingManager) {
@@ -1749,11 +1759,97 @@ export class CubismRenderer_WebGL extends CubismRenderer {
 
   _modelRootFbo: WebGLFramebuffer; // モデルのルートフレームバッファ
 
+  /** 释放并重置所有本地缓存的 Drawable/Quad VBO（切换 GL 上下文、重绑模型或销毁时调用）。 */
+  private resetCachedBuffers(): void {
+    const gl = this.gl;
+    const canDelete =
+      gl != null && (typeof gl.isContextLost !== 'function' || !gl.isContextLost());
+    if (this._drawableBuffers != null) {
+      if (canDelete) {
+        for (let i = 0; i < this._drawableBuffers.length; i++) {
+          const entry = this._drawableBuffers[i];
+          if (!entry) continue;
+          if (entry.vertex) gl.deleteBuffer(entry.vertex);
+          if (entry.uv) gl.deleteBuffer(entry.uv);
+          if (entry.index) gl.deleteBuffer(entry.index);
+        }
+      }
+      this._drawableBuffers.length = 0;
+    } else {
+      this._drawableBuffers = [];
+    }
+    if (this._quadIndexBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadIndexBuffer);
+      this._quadIndexBuffer = null;
+    }
+    if (this._quadVertexBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadVertexBuffer);
+      this._quadVertexBuffer = null;
+    }
+    if (this._quadUvBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadUvBuffer);
+      this._quadUvBuffer = null;
+    }
+    if (this._quadReverseUvBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadReverseUvBuffer);
+      this._quadReverseUvBuffer = null;
+    }
+    this._drawFrameId = 0;
+  }
+
+  /** 按 Drawable 索引复用独立 VBO（静态 UV/Index 只上传一次，动态顶点走 bufferSubData）。 */
+  public getDrawableBuffers(index: number): {
+    vertex: WebGLBuffer | null;
+    vertexBytes: number;
+    vertexFrameId: number;
+    uv: WebGLBuffer | null;
+    index: WebGLBuffer | null;
+  } {
+    let entry = this._drawableBuffers[index];
+    if (!entry) {
+      entry = {
+        vertex: null,
+        vertexBytes: 0,
+        vertexFrameId: -1,
+        uv: null,
+        index: null
+      };
+      this._drawableBuffers[index] = entry;
+    }
+    return entry;
+  }
+
+  /** 复用离屏全屏四边形的静态索引缓冲，避免每帧 createBuffer/deleteBuffer。 */
+  public getQuadIndexBuffer(): WebGLBuffer {
+    if (this._quadIndexBuffer == null) {
+      this._quadIndexBuffer = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, this._quadIndexBuffer);
+      this.gl.bufferData(
+        this.gl.ELEMENT_ARRAY_BUFFER,
+        s_renderTargetIndexArray,
+        this.gl.STATIC_DRAW
+      );
+    }
+    return this._quadIndexBuffer;
+  }
+
   _bufferData: {
     vertex: WebGLBuffer;
     uv: WebGLBuffer;
     index: WebGLBuffer;
   }; // 頂点バッファデータ
+  _drawableBuffers: Array<{
+    vertex: WebGLBuffer | null;
+    vertexBytes: number;
+    vertexFrameId: number;
+    uv: WebGLBuffer | null;
+    index: WebGLBuffer | null;
+  } | null>;
+  _quadIndexBuffer: WebGLBuffer | null;
+  _quadVertexBuffer: WebGLBuffer | null;
+  _quadUvBuffer: WebGLBuffer | null;
+  _quadReverseUvBuffer: WebGLBuffer | null;
+  _drawFrameId: number;
   _extension: any; // 拡張機能
   gl: WebGLRenderingContext | WebGL2RenderingContext; // webglコンテキスト
 }

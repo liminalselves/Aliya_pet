@@ -11,7 +11,7 @@ function loadFile(url, imports = {}, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (['./embed', '../embed'].includes(id) ? EMBED : {}), console,
+  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (['./embed', '../embed'].includes(id) ? EMBED : id.startsWith('./pet/') ? load(id.slice(2), imports, globals) : url.pathname.includes('/src/pet/') && id.startsWith('./') ? load(`pet/${id.slice(2)}`, imports, globals) : {}), console,
     setTimeout, clearTimeout, performance, ...globals });
   return exports;
 }
@@ -604,12 +604,17 @@ test('独立原生气泡取消人物气泡带，保留动作余量、脚底与�
       _bubble: { isActive: true, el: { textContent: '独立气泡不会被人物窗口裁掉' } },
     });
     const r = app._fixedWindowRect();
-    near(r.h, baseH);
-    near(r.y + r.h, 650 - (bounds.minY + bounds.maxY) / 2 * s + baseH / 2);
+    const charW = (bounds.maxX - bounds.minX) * s;
+    const charH = (bounds.maxY - bounds.minY) * s;
+    near(r.w, charW * (1 + 2 * PetApp._wrapPadX));
+    near(r.h, charH * (1 + PetApp._wrapPadTop + PetApp._wrapPadBottom));
+    assert.ok(r.w < baseH * 0.5 / 1.1 && r.h < baseH, '独立气泡下悬浮窗应收紧无效透明边距，小于 1.39 对称外窗');
+    near(r.y + r.h, 650 - bounds.minY * s + charH * PetApp._wrapPadBottom);
     app._appliedRectX = r.x; app._appliedRectY = r.y;
     app._canvas = { getBoundingClientRect: () => ({ left: 0, top: 0, width: r.w, height: r.h }) };
     const t = app._modelViewportTransform();
     near(r.y + (t.originY - bounds.maxY * t.scale) / dpr, 650 - bounds.maxY * s);
+    near(r.y + (t.originY - bounds.minY * t.scale) / dpr, 650 - bounds.minY * s);
     near(t.scale / dpr, s);
     app._scaleTweenValue = () => s * 0.7;
     app._positionBubble();
@@ -941,4 +946,135 @@ test('Windows 固定容量外窗：缩放只改窗内舞台，脚底浮点不动
   assert.deepEqual(queued, [], '缩放全程不触发任何原生窗口几何');
   assert.ok(anchors.length > 0, 'chat 锚点随显示比例更新');
   } finally { globalThis.performance.now = perf; }
+});
+
+test('启动恢复防出屏：拔掉副屏或分辨率缩小时自动拉回主屏并覆写存档，多屏仍连接时保留原副屏位置', async () => {
+  const { clampRestoredStagePosition } = load('pet/geometry');
+  const primaryWa = { x: 0, y: 0, width: 2560, height: 1528 };
+  const leftWa = { x: -1920, y: 0, width: 1920, height: 1080 };
+
+  const clamp = args => ({ ...clampRestoredStagePosition(args) });
+  // 1. 拔掉左侧副屏后单屏启动：原负坐标完全出屏 -> 拉回主屏工作区内
+  assert.deepEqual(
+    clamp({ x: -845, y: 274, width: 400, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 0, y: 274, clamped: true },
+  );
+  // 2. 仅剩极窄透明边缘（20px）落在屏内 -> 仍视为出屏并拉回
+  assert.deepEqual(
+    clamp({ x: -380, y: 200, width: 400, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 0, y: 200, clamped: true },
+  );
+  // 2b. 大缩放下仅透明渲染余量（100px < 单侧留白 ~168px）落在屏内、实体完全出屏 -> 必须拉回
+  assert.deepEqual(
+    clamp({ x: -700, y: 200, width: 800, height: 1200, scaleFactor: 1.5, renderMarginRatio: 1.39, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 0, y: 200, clamped: true },
+  );
+  // 2c. NaN 宽高安全早退，不传播 NaN
+  assert.deepEqual(
+    clamp({ x: 100, y: 200, width: Number.NaN, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 100, y: 200, clamped: false },
+  );
+  // 3. 分辨率从高分屏缩小：原右下角坐标贴边拉回新屏幕右下角
+  assert.deepEqual(
+    clamp({ x: 3200, y: 1800, width: 400, height: 600, scaleFactor: 1, workAreas: [{ x: 0, y: 0, width: 1920, height: 1040 }], fallback: { x: 0, y: 0, width: 1920, height: 1040 } }),
+    { x: 1520, y: 440, clamped: true },
+  );
+  // 4. 左侧副屏仍在连接中：保留副屏位置不误拉回
+  assert.deepEqual(
+    clamp({ x: -1000, y: 300, width: 400, height: 600, scaleFactor: 1.5, workAreas: [leftWa, primaryWa], fallback: primaryWa }),
+    { x: -1000, y: 300, clamped: false },
+  );
+
+  // 5. 端到端通过 applyDesktopGeometry 验证单屏拉回并覆写 localStorage，以及多屏保留
+  const runStartupRestore = async (monitors, savedPos, { availableMonitorsError = false } = {}) => {
+    const sf = 1.5;
+    let pos = { x: 0, y: 0 };
+    let size = { width: Math.round(400 * sf), height: Math.round(600 * sf) };
+    const saved = [];
+    const primary = monitors.find(m => m.primary) ?? monitors[0];
+    const api = {
+      currentMonitor: async () => primary,
+      primaryMonitor: async () => primary,
+      availableMonitors: async () => {
+        if (availableMonitorsError) throw new Error('monitor enumeration transient failure');
+        return monitors;
+      },
+      PhysicalPosition: class { constructor(x, y) { this.x = x; this.y = y; } },
+    };
+    const core = {
+      invoke: async (cmd, args) => {
+        if (cmd === 'set_pet_bounds') {
+          assert.ok(Number.isInteger(args.x) && Number.isInteger(args.y), `set_pet_bounds 必须传整数坐标，实际 (${args.x}, ${args.y})`);
+          pos = { x: args.x, y: args.y };
+          size = { width: args.w, height: args.h };
+        }
+      },
+    };
+    const settingsMod = load('settings');
+    const { PetApp } = load('pet-app', {
+      '@tauri-apps/api/window': api, '@tauri-apps/api/core': core,
+      './platform': { platform: 'tauri' },
+      './settings': { ...settingsMod, saveSettings: s => saved.push({ ...s }) },
+    }, {
+      document: { body: { classList: { toggle() {}, remove() {} }, dataset: {}, style: {} } },
+      window: { get innerWidth() { return size.width / sf; }, get innerHeight() { return size.height / sf; } },
+      requestAnimationFrame: fn => setImmediate(() => fn(0)),
+    });
+    const app = Object.create(PetApp.prototype);
+    Object.assign(app, {
+      _windowSettingsRevision: 0, _windowSettingsTask: Promise.resolve(), _windowResizeRemainder: { x: 0, y: 0 },
+      _settings: { ...settingsMod.DEFAULT_SETTINGS, scale: 0.5, posX: savedPos.x, posY: savedPos.y },
+      _baseFpsCap: 30, _hitAreas: {}, _chatView: null, _winPhysX: 0, _winPhysY: 0, _scaleFactor: sf, _metricsSynced: true,
+      _model: { isReady: () => true, boundsH: 1.1, boundsAspect: 0.5 / 1.1,
+        getStaticBounds: () => ({ minX: -0.2, maxX: 0.3, minY: -0.6, maxY: 0.5 }) },
+      _baseWindowSize: () => ({ baseW: 400, baseH: 600 }), _cancelSnapAnimation() {}, setFpsCap() {}, setMirrored() {},
+      _scaleLimitsFrom: () => ({ minS: 0.2, maxS: 1.5 }), _syncChatAnchor() {}, _broadcastSettings() {},
+      _tauriWindow: {
+        setAlwaysOnTop: async () => {},
+        outerPosition: async () => ({ ...pos }),
+        innerSize: async () => ({ ...size }),
+        outerSize: async () => ({ ...size }),
+        scaleFactor: async () => sf,
+        setPosition: async target => { pos = { x: target.x, y: target.y }; },
+      },
+    });
+    app.applySettings(app._settings, true);
+    await app._windowSettingsTask;
+    return { pos, size, stage: app._physStageRect(size), saved: saved.at(-1) };
+  };
+
+  const single = await runStartupRestore(
+    [{ primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } }],
+    { x: -845, y: 274 },
+  );
+  assert.equal(single.saved.posX, 0, '单屏下左侧出屏舞台应被拉回主屏左边缘');
+  assert.equal(single.saved.posY, 274);
+  assert.equal(single.pos.x + Math.round(single.stage.left), 0);
+
+  const dual = await runStartupRestore(
+    [
+      { primary: false, scaleFactor: 1.5, workArea: { position: { x: -1920, y: 0 }, size: { width: 1920, height: 1080 } } },
+      { primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } },
+    ],
+    { x: -1000, y: 300 },
+  );
+  assert.equal(dual.saved.posX, -1000, '副屏仍连接时应原样保留副屏位置');
+  assert.equal(dual.saved.posY, 300);
+
+  // 6. 历史浮点存档恢复与弹球暂停持久化均须输出整数坐标，满足 Rust set_pet_bounds(i32) 契约
+  const floatRestored = await runStartupRestore(
+    [{ primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } }],
+    { x: 120.75, y: 240.25 },
+  );
+  assert.equal(floatRestored.saved.posX, 121, '恢复存档坐标取整落盘');
+  assert.equal(floatRestored.saved.posY, 240);
+
+  // 7. availableMonitors() 偶发异常时跳过出屏钳制，不得用主屏误覆盖合法副屏坐标
+  const enumFailed = await runStartupRestore(
+    [{ primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } }],
+    { x: -1000, y: 300 },
+    { availableMonitorsError: true },
+  );
+  assert.equal(enumFailed.saved.posX, -1000, '显示器枚举失败时不得误把副屏坐标钳回主屏');
+  assert.equal(enumFailed.saved.posY, 300);
 });

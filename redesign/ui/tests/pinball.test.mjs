@@ -15,7 +15,7 @@ function load(name, imports = {}, globals = {}) {
   const exports = {};
   vm.runInNewContext(code, {
     exports,
-    require: id => imports[id] ?? (id === './embed' ? EMBED : id === './pinball' ? load('pinball') : {}),
+    require: id => imports[id] ?? (id === './embed' ? EMBED : id === './pinball' ? load('pinball') : id.startsWith('./pet/') ? load(id.slice(2), imports, globals) : name.startsWith('pet/') && id.startsWith('./') ? load(`pet/${id.slice(2)}`, imports, globals) : {}),
     console,
     Math,
     performance,

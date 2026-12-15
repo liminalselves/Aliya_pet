@@ -11,7 +11,7 @@ function load(name, imports = {}, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (['./embed', '../embed'].includes(id) ? EMBED : {}), console,
+  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (['./embed', '../embed'].includes(id) ? EMBED : id.startsWith('./pet/') ? load(id.slice(2), imports, globals) : name.startsWith('pet/') && id.startsWith('./') ? load(`pet/${id.slice(2)}`, imports, globals) : {}), console,
     setTimeout, clearTimeout, performance, ...globals });
   return exports;
 }
@@ -402,9 +402,13 @@ test('Android主界面始终可交互，悬浮窗0%与完全穿透通过独立�
   const overlay = harness({ platform: 'android' }); overlay.app._wrapWindow = true;
   overlay.app._applyPetDisplay({ petOpacity: 0, fullClickThrough: false });
   assert.equal(overlay.app._fullClickThrough, true);
+  assert.equal(overlay.app._canvas.style.opacity, '', 'Android 悬浮窗由原生 params.alpha 承担透明度，不与 CSS 叠加');
+  overlay.app._applyPetDisplay({ petOpacity: 75, fullClickThrough: false });
+  assert.equal(overlay.app._fullClickThrough, false);
+  assert.equal(overlay.app._canvas.style.opacity, '');
   overlay.app._applyPetDisplay({ petOpacity: 100, fullClickThrough: false });
   assert.equal(overlay.app._fullClickThrough, false);
-  assert.deepEqual(overlay.displayCalls, [{ opacity: 0, full: false }, { opacity: 100, full: false }]);
+  assert.deepEqual(overlay.displayCalls, [{ opacity: 0, full: false }, { opacity: 75, full: false }, { opacity: 100, full: false }]);
   overlay.click(); assert.equal(overlay.lines.length, 1);
 });
 
@@ -826,4 +830,349 @@ test('抚摸触觉震动：轻点不震，识别后按往返与滑动节律震�
   assert.equal(haptics.length, countBeforeIdle, '手指静止或亚像素抖动不应继续震动');
 
   s.onPointerUp(ctx(idleX));
+});
+
+test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓存按预期生效', async () => {
+  const { PetApp, packHitMaskBitsBase64 } = load('pet-app', {
+    './settings': load('settings'),
+    './platform': { platform: 'tauri', isTouchDevice: false, androidShell: () => null },
+  }, {
+    performance: { now: () => 100 },
+    window: { innerWidth: 800, innerHeight: 800 },
+  });
+
+  // 1) 位打包 Base64 与 Rust 端解码测试向量严格对齐
+  assert.equal(packHitMaskBitsBase64(new Uint8Array([0, 1, 0, 1, 1, 0, 0, 1])), 'mg==');
+  assert.equal(packHitMaskBitsBase64(new Uint8Array(0)), '');
+  // 24 位（3 字节无填充）：[1,0,0,0,0,0,0,0, 0,1,0,0,0,0,0,0, 1,1,0,0,0,0,0,0] -> 0x01, 0x02, 0x03 -> AQID
+  const bits24 = new Uint8Array(24);
+  bits24[0] = 1; bits24[9] = 1; bits24[16] = 1; bits24[17] = 1;
+  assert.equal(packHitMaskBitsBase64(bits24), 'AQID');
+
+  // 2) 静止心跳复用双缓冲且不递增 maskVersion；剪影变动时递增 maskVersion
+  const h = harness({ platform: 'tauri' });
+  const pixels = new Uint8ClampedArray(96 * 96 * 4).fill(255);
+  Object.assign(h.app, {
+    _model: { isReady: () => true },
+    _hitMaskCanvas: { width: 96, height: 96 },
+    _hitMaskCtx: {
+      clearRect() {}, save() {}, translate() {}, scale() {}, drawImage() {}, restore() {}, fillRect() {},
+      getImageData: () => ({ data: pixels }),
+    },
+    _chatView: { hitRects: () => [] },
+  });
+  h.setTime(200); h.app._maybeSendHitMask();
+  const v1 = h.masks.at(-1).maskVersion;
+  h.setTime(1400); h.app._maybeSendHitMask();
+  assert.equal(h.masks.at(-1).maskVersion, v1, '静止 1s TTL 心跳不递增 maskVersion（走 0 字节通道）');
+  pixels[3] = 0;
+  h.setTime(1700); h.app._maybeSendHitMask();
+  assert.equal(h.masks.at(-1).maskVersion, v1 + 1, '剪影变动时递增 maskVersion 触发位打包重传');
+
+  // 3) 暂停/覆盖时同时取消已挂起的 requestAnimationFrame
+  const cancelledRafs = [];
+  let nextRaf = 1;
+  const { PetApp: RafPetApp } = load('pet-app', {
+    './settings': load('settings'),
+    './platform': { platform: 'android', isTouchDevice: true, androidShell: () => null },
+  }, {
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => nextRaf++,
+    cancelAnimationFrame: id => cancelledRafs.push(id),
+    window: { innerWidth: 400, innerHeight: 800 },
+  });
+  const rafApp = Object.create(RafPetApp.prototype);
+  Object.assign(rafApp, {
+    _running: true, _paused: false, _covered: false, _frameQueued: false,
+    _frameTimerId: null, _frameRafId: null, _lastFrameTime: 0, _fpsCap: 60,
+    _pinball: { bouncing: true }, _settings: { batterySaver: false },
+    _syncBackgroundMotion() {}, _cancelPinball() {}, _hidePinballCatchHud() {},
+    _cancelInteraction() {}, _resetDragState() {},
+  });
+  rafApp._scheduleFrame();
+  assert.equal(rafApp._frameRafId, 1);
+  rafApp.setPaused(true);
+  assert.deepEqual(cancelledRafs, [1], 'setPaused(true) 必须取消挂起的 rAF');
+  assert.equal(rafApp._frameRafId, null);
+  assert.equal(rafApp._frameQueued, false);
+
+  // 4) 有 ResizeObserver 时 _readCanvasRect 稳态零回流，标脏后再重读
+  let rectReads = 0;
+  const rectApp = Object.create(PetApp.prototype);
+  Object.assign(rectApp, {
+    _canvas: { getBoundingClientRect: () => ({ left: 10, top: 20, width: 300 + ++rectReads, height: 400 }) },
+    _canvasResizeObserver: { observe() {} },
+    _cachedCanvasRect: null,
+    _canvasRectDirty: true,
+  });
+  const r1 = rectApp._readCanvasRect();
+  const r2 = rectApp._readCanvasRect();
+  assert.equal(rectReads, 1, '稳态复用缓存矩形，不重复调用 getBoundingClientRect');
+  assert.deepEqual(r1, r2);
+  rectApp._canvasRectDirty = true;
+  const r3 = rectApp._readCanvasRect();
+  assert.equal(rectReads, 2, '标脏后重新读取最新几何');
+  assert.notEqual(r3.width, r1.width);
+
+  // 5) 有 ResizeObserver 时 _readChatLauncherNorm 稳态零回流，标脏后再重读
+  let launcherReads = 0;
+  const launcherApp = Object.create(PetApp.prototype);
+  Object.assign(launcherApp, {
+    _chatLauncher: {
+      hidden: false,
+      getBoundingClientRect: () => ({ left: 100 + ++launcherReads, top: 600, width: 80, height: 30 }),
+    },
+    _canvasResizeObserver: { observe() {} },
+    _launcherRectDirty: true,
+    _cachedLauncherBox: null,
+    _cachedLauncherNorm: null,
+    _cachedLauncherViewW: 0,
+    _cachedLauncherViewH: 0,
+    _cachedLauncherHidden: true,
+  });
+  const l1 = launcherApp._readChatLauncherNorm();
+  const l2 = launcherApp._readChatLauncherNorm();
+  assert.equal(launcherReads, 1, '聊天入口稳态复用缓存，不触发每帧 getBoundingClientRect');
+  assert.deepEqual(l1, l2);
+  launcherApp._launcherRectDirty = true;
+  const l3 = launcherApp._readChatLauncherNorm();
+  assert.equal(launcherReads, 2, '聊天入口标脏后刷新几何');
+  assert.notEqual(l3[0], l1[0]);
+
+  // 6) createTauriHitMaskSender 单次 invoke 失败时重置版本缓存，下次心跳重传完整 dataBits
+  const { createTauriHitMaskSender } = load('pet/hit-mask-controller', {}, { Uint8Array });
+  const sentPayloads = [];
+  let shouldFail = true;
+  const sender = createTauriHitMaskSender(async (_cmd, args) => {
+    sentPayloads.push(args);
+    if (shouldFail) {
+      shouldFail = false;
+      throw new Error('ipc failed');
+    }
+  });
+  const sampleMask = new Uint8Array([0, 1, 1, 0, 1, 0, 0, 1]);
+  sender({ cols: 4, rows: 2, data: sampleMask, maskVersion: 1, interacting: false });
+  await new Promise(resolve => setImmediate(resolve));
+  sender({ cols: 4, rows: 2, data: sampleMask, maskVersion: 1, interacting: false });
+  await new Promise(resolve => setImmediate(resolve));
+  sender({ cols: 4, rows: 2, data: sampleMask, maskVersion: 1, interacting: false });
+  assert.equal(typeof sentPayloads[0].dataBits, 'string');
+  assert.equal(typeof sentPayloads[1].dataBits, 'string', '首次失败后下次心跳必须补传完整 dataBits');
+  assert.equal(sentPayloads[2].dataBits, undefined, '成功后再发同版本才走 0 字节心跳');
+
+  // 7) publishHitMask 对浮点 winPhysX/winPhysY 取整，避免分数 DPI/弹球坐标触发 Rust i32 反序列化失败
+  const { publishHitMask } = load('pet/hit-mask-controller', {}, {
+    Uint8Array,
+    performance: { now: () => 123 },
+    window: { innerWidth: 400, innerHeight: 600 },
+  });
+  const roundedPayloads = [];
+  publishHitMask({
+    platform: 'tauri',
+    wrapWindow: false,
+    cols: 4,
+    alphaThreshold: 16,
+    canvas: null,
+    mirror: false,
+    modelReady: true,
+    skipSampling: false,
+    interactionBusy: false,
+    winPhysX: 123.75,
+    winPhysY: -45.25,
+    scaleFactor: 1.5,
+    chatLauncher: null,
+    shellSyncNotice: null,
+    getAndroidShell: () => null,
+    isPointerInteracting: () => true,
+    readCanvasRect: () => ({ left: 0, top: 0, width: 400, height: 600 }),
+    getExtraHitRects: () => [],
+    hitMaskCanvas: null,
+    hitMaskCtx: null,
+    hitMaskData: sampleMask,
+    hitMaskScratch: sampleMask,
+    hitMaskVersion: 1,
+    hitMaskRows: 2,
+    hitMaskLastMs: 0,
+    hitMaskSentMs: 0,
+    hitMaskGeometry: '',
+    hitMaskRect: { left: 10.4, top: 20.6, width: 100.2, height: 200.8 },
+    hitMaskInteracting: false,
+    hitMaskSend: (args) => roundedPayloads.push(args),
+  }, null);
+  assert.equal(roundedPayloads.length, 1);
+  assert.equal(Number.isInteger(roundedPayloads[0].winX), true);
+  assert.equal(Number.isInteger(roundedPayloads[0].winY), true);
+  assert.equal(roundedPayloads[0].winX, 124);
+  assert.equal(roundedPayloads[0].winY, -45);
+});
+
+test('Android 悬浮窗 hitMask：自适应分辨率，着色器/空帧保护，静置与自动动作零 GPU 回读，结构性变化即时刷新', () => {
+  let now = 0;
+  let reads = 0;
+  let mode = 'empty'; // 'empty' | 'right' | 'left' | 'top'
+  const androidMasks = [];
+  const win = { innerWidth: 150, innerHeight: 200, addEventListener() {} };
+  const { PetApp } = load('pet-app', {
+    './settings': load('settings'),
+    './platform': {
+      platform: 'android',
+      isTouchDevice: true,
+      androidShell: () => ({
+        setHitMask: (cols, rows, data) => androidMasks.push({ cols, rows, data }),
+      }),
+    },
+  }, { performance: { now: () => now }, window: win });
+
+  const maskCanvas = { width: 0, height: 0 };
+  const ctx = {
+    clearRect() {}, save() {}, restore() {}, translate() {}, scale() {}, drawImage() {}, fillRect() {},
+    getImageData(_x, _y, w, h) {
+      reads++;
+      const data = new Uint8ClampedArray(w * h * 4);
+      if (mode === 'right') {
+        for (let row = 0; row < h; row++) {
+          for (let col = Math.floor(w / 2); col < w; col++) data[(row * w + col) * 4 + 3] = 255;
+        }
+      } else if (mode === 'left') {
+        for (let row = 0; row < h; row++) {
+          for (let col = 0; col < Math.floor(w / 2); col++) data[(row * w + col) * 4 + 3] = 255;
+        }
+      } else if (mode === 'top') {
+        for (let row = 0; row < Math.floor(h / 2); row++) {
+          for (let col = 0; col < w; col++) data[(row * w + col) * 4 + 3] = 255;
+        }
+      }
+      return { data };
+    },
+  };
+  let actionPlaying = false;
+  let catEarTransitioning = false;
+  let shaderLoaded = false;
+  const app = Object.assign(Object.create(PetApp.prototype), {
+    _wrapWindow: true,
+    _scaleFactor: 3,
+    _winPhysX: 0,
+    _winPhysY: 0,
+    _settings: { mirror: false },
+    _catEarsVisible: true,
+    _fullClickThrough: false,
+    _activePointerId: null,
+    _dragging: false,
+    _nativeDragging: false,
+    _model: {
+      isReady: () => true,
+      get isShaderLoaded() { return shaderLoaded; },
+      get isActionPlaying() { return actionPlaying; },
+      get isCatEarTransitioning() { return catEarTransitioning; },
+    },
+    _canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 150, height: 200 }) },
+    _hitMaskCanvas: maskCanvas,
+    _hitMaskCtx: ctx,
+    _hitMaskData: new Uint8Array(0),
+    _hitMaskScratch: new Uint8Array(0),
+    _hitMaskVersion: 0,
+    _hitMaskCols: 0,
+    _hitMaskRows: 0,
+    _hitMaskLastMs: 0,
+    _hitMaskSentMs: 0,
+    _hitMaskEmptyMs: null,
+    _hitMaskPendingRest: false,
+    _hitMaskGeometry: '',
+    _hitMaskRect: { left: 0, top: 0, width: 0, height: 0 },
+    _hitMaskInteracting: false,
+    _hitMaskSend: null,
+  });
+
+  // 0) 着色器尚未加载完成时不回读也不下发空掩码；若着色器就绪但采到全透明空帧，同样拒收并在短退避后自动补采
+  now = 20; app._maybeSendHitMask();
+  assert.equal(reads, 0, '着色器未就绪时跳过 GPU 回读');
+  assert.equal(androidMasks.length, 0);
+  shaderLoaded = true;
+  now = 40; app._maybeSendHitMask();
+  assert.equal(reads, 1, '着色器就绪后首次尝试采样');
+  assert.equal(androidMasks.length, 0, '采到全透明空帧不得下发空掩码清空 TouchableRegion');
+  now = 80; app._maybeSendHitMask();
+  assert.equal(reads, 1, '空帧短退避窗口内不高频重试');
+
+  // 1) 真实画面绘制出来后，按 3 CSS px/格自适应为 50x67（而非小窗过采样的 96x128）
+  mode = 'right';
+  now = 160; app._maybeSendHitMask();
+  assert.equal(reads, 2);
+  assert.equal(androidMasks.length, 1);
+  assert.equal(androidMasks[0].cols, 50);
+  assert.equal(androidMasks[0].rows, 67);
+  assert.equal(app._maskOpaqueAt({ clientX: 30, clientY: 100 }), false, '左半透明区应按 50 列判为穿透');
+  assert.equal(app._maskOpaqueAt({ clientX: 120, clientY: 100 }), true, '右半不透明区应按 50 列判为命中');
+
+  // 2) 静置待机、自动动作播放、手指互动、原生拖动期间均保持零 GPU 回读（窗口本地坐标自动随窗移动）
+  for (let t = 400; t <= 4000; t += 300) {
+    now = t;
+    actionPlaying = t >= 1000 && t <= 2200;
+    app._activePointerId = t >= 2500 && t <= 2800 ? 1 : null;
+    app._nativeDragging = t >= 3100 && t <= 3400;
+    app._maybeSendHitMask();
+  }
+  actionPlaying = false; app._activePointerId = null; app._nativeDragging = false;
+  now = 4300; app._maybeSendHitMask();
+  assert.equal(reads, 2, '静置、自动动作、互动与拖动均不得触发同步 GPU 回读');
+  assert.equal(androidMasks.length, 1, '无结构变化时不得重复重建 TouchableRegion');
+
+  // 3) 镜像翻转在动作中途触发：先立即采一次，动作结束后再补采一次干净静息轮廓，随后归零
+  actionPlaying = true;
+  mode = 'left';
+  app._settings.mirror = true;
+  now = 5000; app._maybeSendHitMask();
+  assert.equal(reads, 3, '镜像翻转立即重采');
+  assert.equal(androidMasks.length, 2);
+  now = 5400; app._maybeSendHitMask();
+  assert.equal(reads, 3, '动作进行中不再反复回读');
+  actionPlaying = false;
+  mode = 'top';
+  now = 6000; app._maybeSendHitMask();
+  assert.equal(reads, 4, '动作结束后补采一次静息轮廓');
+  assert.equal(androidMasks.length, 3);
+  now = 7000; app._maybeSendHitMask();
+  assert.equal(reads, 4, '补采后恢复零回读');
+
+  // 4) 猫耳开关触发淡变：淡变结束后自动补采一次最终轮廓
+  app._catEarsVisible = false;
+  catEarTransitioning = true;
+  now = 8000; app._maybeSendHitMask();
+  const afterEarStart = reads;
+  now = 8100; app._maybeSendHitMask();
+  assert.equal(reads, afterEarStart, '淡变中途不重复回读');
+  catEarTransitioning = false;
+  mode = 'right';
+  now = 8400; app._maybeSendHitMask();
+  assert.equal(reads, afterEarStart + 1, '猫耳淡变完成后补采最终轮廓');
+
+  // 5) 完全穿透期间跳过回读；穿透期间若发生结构变化，关闭穿透后立即补采
+  const beforeCt = reads;
+  app._fullClickThrough = true;
+  app._settings.mirror = false;
+  now = 9000; app._maybeSendHitMask();
+  assert.equal(reads, beforeCt, '完全穿透期间跳过回读');
+  app._fullClickThrough = false;
+  mode = 'left';
+  now = 9300; app._maybeSendHitMask();
+  assert.equal(reads, beforeCt + 1, '关闭穿透后检测到期间镜像变更，立刻补采');
+
+  // 6) 放大缩放补间期间窗口已扩到终点，首帧先采保底轮廓，补间结束后自动补采最终放大轮廓
+  const beforeScale = reads;
+  const beforeScaleSent = androidMasks.length;
+  win.innerWidth = 210;
+  win.innerHeight = 280;
+  app._canvas = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 210, height: 280 }) };
+  app._scaleTween = { from: 100, to: 140, start: 10000, settled: true };
+  mode = 'left';
+  now = 10020; app._maybeSendHitMask();
+  assert.equal(reads, beforeScale + 1, '外窗扩大首帧立即采保底轮廓');
+  assert.equal(androidMasks.length, beforeScaleSent + 1);
+  now = 10100; app._maybeSendHitMask();
+  assert.equal(reads, beforeScale + 1, '缩放补间中途不重复回读');
+  app._scaleTween = null;
+  mode = 'top';
+  now = 10250; app._maybeSendHitMask();
+  assert.equal(reads, beforeScale + 2, '缩放补间结束后必须补采最终静息轮廓，防止放大区域穿透');
+  assert.equal(androidMasks.length, beforeScaleSent + 2);
 });

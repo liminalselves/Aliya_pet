@@ -145,7 +145,7 @@ function loadModule(relPath, imports = {}, globals = {}) {
   const exports = {};
   vm.runInNewContext(code, {
     exports,
-    require: (id) => imports[id] ?? {},
+    require: (id) => imports[id] ?? (id.startsWith('./pet/') ? loadModule(`src/${id.slice(2)}.ts`, imports, globals) : id.startsWith('./') && relPath.startsWith('src/pet/') ? loadModule(`src/pet/${id.slice(2)}.ts`, imports, globals) : {}),
     console,
     setTimeout,
     clearTimeout,

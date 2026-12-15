@@ -9,7 +9,7 @@ function load(name, imports = {}, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(code, { exports, require: id => imports[id] ?? {}, console, performance, ...globals });
+  vm.runInNewContext(code, { exports, require: id => imports[id] ?? (id.startsWith('./pet/') ? load(id.slice(2), imports, globals) : {}), console, performance, ...globals });
   return exports;
 }
 

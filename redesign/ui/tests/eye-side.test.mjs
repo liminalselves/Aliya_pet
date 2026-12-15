@@ -37,6 +37,8 @@ function loadSource(name, globals = {}, imports = null) {
     require(id) {
       if (imports?.[id]) return imports[id];
       if (id === './embed' || id === '../embed') return EMBED;
+      if (id.startsWith('./pet/')) return loadSource(id.slice(2), globals, imports);
+      if (name.startsWith('pet/') && id.startsWith('./')) return loadSource(`pet/${id.slice(2)}`, globals, imports);
       if (imports) return {};
       throw new Error(`unexpected runtime import: ${id}`);
     },

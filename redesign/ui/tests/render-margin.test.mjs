@@ -60,11 +60,13 @@ const appCode = ts.transpileModule(readFileSync(resolve(uiRoot, 'src/pet-app.ts'
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
 }).outputText;
 vm.runInContext(`(function(require, exports) {\n${appCode}\n})`, context)(id =>
-  id.startsWith('@framework/') ? load(resolve(frameworkRoot, `${id.slice(11)}.ts`)) : {}, appModule.exports);
+  id.startsWith('@framework/') ? load(resolve(frameworkRoot, `${id.slice(11)}.ts`))
+  : id.startsWith('./pet/') ? load(resolve(uiRoot, `src/${id.slice(2)}.ts`)) : {}, appModule.exports);
 const { PetApp } = appModule.exports;
 
 test('新动作×全部表情×极端注视及动作切换的正式Core顶点均保留5%渲染安全带', async () => {
-  const summary = { cases: 0, frames: 0, maxX: 0, maxY: 0, required: 0, worst: null };
+  const summary = { cases: 0, frames: 0, maxX: 0, maxY: 0, required: 0, worst: null,
+    padLeft: 0, padRight: 0, padTop: 0, padBottom: 0 };
   const gazes = [[.5, .5], [0, 0], [1, 0], [0, 1], [1, 1]];
   let p;
   function sample(label) {
@@ -73,6 +75,11 @@ test('新动作×全部表情×极端注视及动作切换的正式Core顶点均
     summary.frames++;
     summary.maxX = Math.max(summary.maxX, -b.minX, b.maxX);
     summary.maxY = Math.max(summary.maxY, -b.minY, b.maxY);
+    const sb = p.getStaticBounds();
+    summary.padLeft = Math.max(summary.padLeft, (sb.minX - b.minX) / p.boundsW);
+    summary.padRight = Math.max(summary.padRight, (b.maxX - sb.maxX) / p.boundsW);
+    summary.padBottom = Math.max(summary.padBottom, (sb.minY - b.minY) / p.boundsH);
+    summary.padTop = Math.max(summary.padTop, (b.maxY - sb.maxY) / p.boundsH);
     // Use the actual native window aspect, not the old approximate width 0.64H.
     const required = Math.max(-b.minX / (.5 * p.boundsW), b.maxX / (.5 * p.boundsW),
       -b.minY / (.5 * p.boundsH), b.maxY / (.5 * p.boundsH));
@@ -103,6 +110,12 @@ test('新动作×全部表情×极端注视及动作切换的正式Core顶点均
   const margin = PetApp._renderMarginRatio;
   console.log(JSON.stringify({ ...summary, withSafety: summary.required * 1.05, configured: margin }));
   assert.ok(margin >= summary.required * 1.05, `渲染余量${margin}不足，需至少${summary.required * 1.05}`);
+  assert.ok(PetApp._wrapPadX >= Math.max(summary.padLeft, summary.padRight) * 1.05,
+    `悬浮窗水平边距${PetApp._wrapPadX}不足，需至少${Math.max(summary.padLeft, summary.padRight) * 1.05}`);
+  assert.ok(PetApp._wrapPadTop >= summary.padTop * 1.05,
+    `悬浮窗顶部边距${PetApp._wrapPadTop}不足，需至少${summary.padTop * 1.05}`);
+  assert.ok(PetApp._wrapPadBottom >= summary.padBottom * 1.05,
+    `悬浮窗底部边距${PetApp._wrapPadBottom}不足，需至少${summary.padBottom * 1.05}`);
 
   // Exercise the real PetApp._render and Cubism matrices at minimum/default/
   // monitor-limited maximum size. Stub GL calls, then project the conservative

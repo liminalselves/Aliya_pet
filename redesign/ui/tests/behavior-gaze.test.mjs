@@ -171,7 +171,8 @@ test('真实 PetApp Android 暂停入口同步 petRunning，恢复后重新跟�
   h.b.randomSpeechEnabled = true; h.b.randomSpeechIntervalMinutes = 0.1;
   h.b.onRandomSpeech = () => { speeches++; }; h.b.refreshRandomSpeech();
   const exports = {};
-  vm.runInNewContext(source('pet-app'), { ...h.globals, exports, require: id => id === './platform' ? { platform: 'android', androidShell: () => null } : {} });
+  const loadPet = id => { const e = {}; vm.runInNewContext(source(id), { ...h.globals, exports: e, require: r => r.startsWith('./') ? loadPet(`pet/${r.slice(2)}`) : {} }); return e; };
+  vm.runInNewContext(source('pet-app'), { ...h.globals, exports, require: id => id === './platform' ? { platform: 'android', androidShell: () => null } : id.startsWith('./pet/') ? loadPet(id.slice(2)) : {} });
   const app = Object.create(exports.PetApp.prototype);
   Object.assign(app, { _paused: false, _running: true, _behavior: h.b,
     _syncBackgroundMotion() {}, _cancelInteraction() {}, _resetDragState() {}, _scheduleFrame() {},

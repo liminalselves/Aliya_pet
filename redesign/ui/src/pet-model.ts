@@ -249,7 +249,11 @@ export class PetModel
       renderer.setClippingMaskBufferSize(512);
     }
     // renderer.initialize 刻意不碰 WebGL（官方设计），gl 必须经 startUp 注入
-    this.getRenderer().startUp(this._gl);
+    renderer.startUp(this._gl);
+    // 提前并行触发着色器异步加载，避免首个渲染帧仍未完成编译导致透明空帧。
+    if (typeof renderer.loadShaders === 'function') {
+      renderer.loadShaders(this._shaderPath);
+    }
     for (let i = 0; i < textureCount; i++) {
       const tex = await this._loadTexture(
         this._setting.getTextureFileName(i)
@@ -852,6 +856,13 @@ export class PetModel
     return this._ready && !this._motionManager.isFinished();
   }
 
+  /** 着色器是否已完成异步加载与编译（未完成前 drawModel 会输出全透明空帧）。 */
+  get isShaderLoaded(): boolean {
+    if (!this._ready || !this._gl) return false;
+    const renderer = this.getRenderer() as { isShaderLoaded?: () => boolean } | null;
+    return renderer?.isShaderLoaded ? renderer.isShaderLoaded() : true;
+  }
+
   /** PetBehaviorHost：播放语义动作（可互相打断，队列自带交叉淡出）。 */
   public playAction(name: string): boolean {
     if (!this._ready) return false;
@@ -1024,6 +1035,13 @@ export class PetModel
   /** 模型是否有可隐藏的猫耳部件。 */
   public get hasCatEars(): boolean {
     return this._earPartIndex >= 0;
+  }
+
+  /** 猫耳是否正在淡入或淡出。 */
+  public get isCatEarTransitioning(): boolean {
+    if (this._earPartIndex < 0) return false;
+    const target = this._earsVisible ? 1 : 0;
+    return this._earBlend !== target;
   }
 
   /**

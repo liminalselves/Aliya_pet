@@ -376,40 +376,17 @@ export class CubismShader_WebGL {
 
     this.gl.useProgram(shaderSet.shaderProgram);
 
-    // 頂点配列の設定
-    if (renderer._bufferData.vertex == null) {
-      renderer._bufferData.vertex = this.gl.createBuffer();
-    }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.vertex);
-
-    // 頂点配列の設定
-    const vertexArray: Float32Array = model.getDrawableVertices(index);
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, vertexArray, this.gl.DYNAMIC_DRAW);
-    this.gl.enableVertexAttribArray(shaderSet.attributePositionLocation);
-    this.gl.vertexAttribPointer(
-      shaderSet.attributePositionLocation,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
+    this.bindDrawableVertexBuffer(
+      renderer,
+      model,
+      index,
+      shaderSet.attributePositionLocation
     );
-
-    // テクスチャ頂点の設定
-    if (renderer._bufferData.uv == null) {
-      renderer._bufferData.uv = this.gl.createBuffer();
-    }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.uv);
-    const uvArray: Float32Array = model.getDrawableVertexUvs(index);
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, uvArray, this.gl.DYNAMIC_DRAW);
-    this.gl.enableVertexAttribArray(shaderSet.attributeTexCoordLocation);
-    this.gl.vertexAttribPointer(
-      shaderSet.attributeTexCoordLocation,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
+    this.bindDrawableUvBuffer(
+      renderer,
+      model,
+      index,
+      shaderSet.attributeTexCoordLocation
     );
 
     if (masked) {
@@ -531,23 +508,81 @@ export class CubismShader_WebGL {
       }
     }
 
-    // IBOを作成し、データを転送
-    if (renderer._bufferData.index == null) {
-      renderer._bufferData.index = this.gl.createBuffer();
-    }
-    const indexArray: Uint16Array = model.getDrawableVertexIndices(index);
-
-    this.gl.bindBuffer(
-      this.gl.ELEMENT_ARRAY_BUFFER,
-      renderer._bufferData.index
-    );
-    this.gl.bufferData(
-      this.gl.ELEMENT_ARRAY_BUFFER,
-      indexArray,
-      this.gl.DYNAMIC_DRAW
-    );
+    this.bindDrawableIndexBuffer(renderer, model, index);
 
     this.gl.blendFuncSeparate(srcColor, dstColor, srcAlpha, dstAlpha);
+  }
+
+  private bindDrawableVertexBuffer(
+    renderer: CubismRenderer_WebGL,
+    model: Readonly<CubismModel>,
+    index: number,
+    location: number
+  ): void {
+    const buf = renderer.getDrawableBuffers(index);
+    if (buf.vertex == null) {
+      buf.vertex = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buf.vertex);
+      const vertexArray: Float32Array = model.getDrawableVertices(index);
+      this.gl.bufferData(this.gl.ARRAY_BUFFER, vertexArray, this.gl.DYNAMIC_DRAW);
+      buf.vertexBytes = vertexArray.byteLength;
+      buf.vertexFrameId = renderer._drawFrameId;
+    } else {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buf.vertex);
+      if (buf.vertexFrameId !== renderer._drawFrameId) {
+        const vertexArray: Float32Array = model.getDrawableVertices(index);
+        if (buf.vertexBytes === vertexArray.byteLength) {
+          this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, vertexArray);
+        } else {
+          this.gl.bufferData(this.gl.ARRAY_BUFFER, vertexArray, this.gl.DYNAMIC_DRAW);
+          buf.vertexBytes = vertexArray.byteLength;
+        }
+        buf.vertexFrameId = renderer._drawFrameId;
+      }
+    }
+    this.gl.enableVertexAttribArray(location);
+    this.gl.vertexAttribPointer(location, 2, this.gl.FLOAT, false, 0, 0);
+  }
+
+  private bindDrawableUvBuffer(
+    renderer: CubismRenderer_WebGL,
+    model: Readonly<CubismModel>,
+    index: number,
+    location: number
+  ): void {
+    const buf = renderer.getDrawableBuffers(index);
+    if (buf.uv == null) {
+      buf.uv = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buf.uv);
+      this.gl.bufferData(
+        this.gl.ARRAY_BUFFER,
+        model.getDrawableVertexUvs(index),
+        this.gl.STATIC_DRAW
+      );
+    } else {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buf.uv);
+    }
+    this.gl.enableVertexAttribArray(location);
+    this.gl.vertexAttribPointer(location, 2, this.gl.FLOAT, false, 0, 0);
+  }
+
+  private bindDrawableIndexBuffer(
+    renderer: CubismRenderer_WebGL,
+    model: Readonly<CubismModel>,
+    index: number
+  ): void {
+    const buf = renderer.getDrawableBuffers(index);
+    if (buf.index == null) {
+      buf.index = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, buf.index);
+      this.gl.bufferData(
+        this.gl.ELEMENT_ARRAY_BUFFER,
+        model.getDrawableVertexIndices(index),
+        this.gl.STATIC_DRAW
+      );
+    } else {
+      this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, buf.index);
+    }
   }
 
   /**
@@ -782,16 +817,18 @@ export class CubismShader_WebGL {
       }
     }
 
-    // 頂点位置属性の設定
-    if (!renderer._bufferData.vertex) {
-      renderer._bufferData.vertex = this.gl.createBuffer();
+    // 頂点位置属性の設定（静态四边形 VBO 只上传一次）
+    if (renderer._quadVertexBuffer == null) {
+      renderer._quadVertexBuffer = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadVertexBuffer);
+      this.gl.bufferData(
+        this.gl.ARRAY_BUFFER,
+        s_renderTargetVertexArray,
+        this.gl.STATIC_DRAW
+      );
+    } else {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadVertexBuffer);
     }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.vertex);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      s_renderTargetVertexArray,
-      this.gl.STATIC_DRAW
-    );
     this.gl.enableVertexAttribArray(shaderSet.attributePositionLocation);
     this.gl.vertexAttribPointer(
       shaderSet.attributePositionLocation,
@@ -803,15 +840,17 @@ export class CubismShader_WebGL {
     );
 
     // テクスチャ座標属性の設定
-    if (!renderer._bufferData.uv) {
-      renderer._bufferData.uv = this.gl.createBuffer();
+    if (renderer._quadReverseUvBuffer == null) {
+      renderer._quadReverseUvBuffer = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadReverseUvBuffer);
+      this.gl.bufferData(
+        this.gl.ARRAY_BUFFER,
+        s_renderTargetReverseUvArray,
+        this.gl.STATIC_DRAW
+      );
+    } else {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadReverseUvBuffer);
     }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.uv);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      s_renderTargetReverseUvArray,
-      this.gl.STATIC_DRAW
-    );
     this.gl.enableVertexAttribArray(shaderSet.attributeTexCoordLocation);
     this.gl.vertexAttribPointer(
       shaderSet.attributeTexCoordLocation,
@@ -854,49 +893,25 @@ export class CubismShader_WebGL {
       this._shaderSets[ShaderNames.ShaderNames_SetupMask];
     this.gl.useProgram(shaderSet.shaderProgram);
 
-    // 頂点配列の設定
-    if (renderer._bufferData.vertex == null) {
-      renderer._bufferData.vertex = this.gl.createBuffer();
-    }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.vertex);
-    const vertexArray: Float32Array = model.getDrawableVertices(index);
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, vertexArray, this.gl.DYNAMIC_DRAW);
-    this.gl.enableVertexAttribArray(shaderSet.attributePositionLocation);
-    this.gl.vertexAttribPointer(
-      shaderSet.attributePositionLocation,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
+    this.bindDrawableVertexBuffer(
+      renderer,
+      model,
+      index,
+      shaderSet.attributePositionLocation
     );
 
-    //テクスチャ設定
-    if (renderer._bufferData.uv == null) {
-      renderer._bufferData.uv = this.gl.createBuffer();
-    }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.uv);
+    // テクスチャ設定
     const textureNo: number = model.getDrawableTextureIndex(index);
     const textureId: WebGLTexture = renderer.getBindedTextures().get(textureNo);
     this.gl.activeTexture(this.gl.TEXTURE0);
     this.gl.bindTexture(this.gl.TEXTURE_2D, textureId);
     this.gl.uniform1i(shaderSet.samplerTexture0Location, 0);
 
-    // テクスチャ頂点の設定
-    if (renderer._bufferData.uv == null) {
-      renderer._bufferData.uv = this.gl.createBuffer();
-    }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.uv);
-    const uvArray: Float32Array = model.getDrawableVertexUvs(index);
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, uvArray, this.gl.DYNAMIC_DRAW);
-    this.gl.enableVertexAttribArray(shaderSet.attributeTexCoordLocation);
-    this.gl.vertexAttribPointer(
-      shaderSet.attributeTexCoordLocation,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
+    this.bindDrawableUvBuffer(
+      renderer,
+      model,
+      index,
+      shaderSet.attributeTexCoordLocation
     );
 
     // チャンネル
@@ -937,21 +952,7 @@ export class CubismShader_WebGL {
     const srcAlpha: number = this.gl.ZERO;
     const dstAlpha: number = this.gl.ONE_MINUS_SRC_ALPHA;
 
-    // IBOを作成し、データを転送
-    if (renderer._bufferData.index == null) {
-      renderer._bufferData.index = this.gl.createBuffer();
-    }
-    const indexArray: Uint16Array = model.getDrawableVertexIndices(index);
-
-    this.gl.bindBuffer(
-      this.gl.ELEMENT_ARRAY_BUFFER,
-      renderer._bufferData.index
-    );
-    this.gl.bufferData(
-      this.gl.ELEMENT_ARRAY_BUFFER,
-      indexArray,
-      this.gl.DYNAMIC_DRAW
-    );
+    this.bindDrawableIndexBuffer(renderer, model, index);
 
     this.gl.blendFuncSeparate(srcColor, dstColor, srcAlpha, dstAlpha);
   }
@@ -1015,16 +1016,18 @@ export class CubismShader_WebGL {
     this.gl.bindTexture(this.gl.TEXTURE_2D, tex);
     this.gl.uniform1i(shaderSet.samplerTexture0Location, 0);
 
-    // 頂点位置属性の設定
-    if (!renderer._bufferData.vertex) {
-      renderer._bufferData.vertex = this.gl.createBuffer();
+    // 頂点位置属性の設定（静态四边形 VBO 只上传一次）
+    if (renderer._quadVertexBuffer == null) {
+      renderer._quadVertexBuffer = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadVertexBuffer);
+      this.gl.bufferData(
+        this.gl.ARRAY_BUFFER,
+        s_renderTargetVertexArray,
+        this.gl.STATIC_DRAW
+      );
+    } else {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadVertexBuffer);
     }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.vertex);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      s_renderTargetVertexArray,
-      this.gl.STATIC_DRAW
-    );
     this.gl.enableVertexAttribArray(shaderSet.attributePositionLocation);
     this.gl.vertexAttribPointer(
       shaderSet.attributePositionLocation,
@@ -1036,15 +1039,17 @@ export class CubismShader_WebGL {
     );
 
     // テクスチャ座標属性の設定
-    if (!renderer._bufferData.uv) {
-      renderer._bufferData.uv = this.gl.createBuffer();
+    if (renderer._quadUvBuffer == null) {
+      renderer._quadUvBuffer = this.gl.createBuffer();
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadUvBuffer);
+      this.gl.bufferData(
+        this.gl.ARRAY_BUFFER,
+        s_renderTargetUvArray,
+        this.gl.STATIC_DRAW
+      );
+    } else {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._quadUvBuffer);
     }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, renderer._bufferData.uv);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      s_renderTargetUvArray,
-      this.gl.STATIC_DRAW
-    );
     this.gl.enableVertexAttribArray(shaderSet.attributeTexCoordLocation);
     this.gl.vertexAttribPointer(
       shaderSet.attributeTexCoordLocation,

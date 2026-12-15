@@ -11,7 +11,7 @@ Android 主界面承载完整互动，悬浮窗只承载基础互动，约束见
         ┌────────────────────────────────────────────┐
         │             共享前端（ui/src/）              │
         │  platform.ts  ← 平台能力抽象│
-        │  pet-app.ts     渲染循环 / 指针 / 窗口         │
+        │  pet-app.ts + pet/  渲染循环 / 指针 / 几何 / 弹球 / 穿透 │
         │  pet-model.ts   模型通道                      │
         │  interaction/   抚摸/程序式反应/点击          │
         │  dialogue/behavior/settings                  │
@@ -26,7 +26,8 @@ Android 主界面承载完整互动，悬浮窗只承载基础互动，约束见
 ## 渲染层（官方 Cubism Web SDK 5-r.5）
 
 - **Framework**（TypeScript）+ **Core** 6.0.1（wasm，内嵌于
-  `live2dcubismcore.js`），取自 `third_party/cubism-web-sdk/`。
+  `live2dcubismcore.js`），取自 `third_party/cubism-web-sdk/`。其中 `Framework/src/rendering/cubismrenderer_webgl.ts`
+  与 `cubismshader_webgl.ts` 含项目本地补丁：按 Drawable 复用独立 VBO（静态 UV/Index 单次上传、动态顶点走 `bufferSubData`、同帧多 pass 跳过重复上传）、离屏 Quad 静态 VBO 缓存及上下文/模型重建时自动重置，以及 `isShaderLoaded()` 着色器就绪探针（升级上游 SDK 时需保留）。
 - Vite 别名 `@framework/*` 指向 `third_party/cubism-web-sdk/Framework/src`。
 - WebGL2 画布，30fps 帧率上限（URL 参数 `?fps=N` 可调）；非省电模式下拖动、抚摸、点击反应期间及结束后 400ms
   临时 60fps；省电模式保持 15fps（`LiftPose` 拆分子步且拖动跳过 GPU 回读，保证画面与位置对齐）。弹球模式弹跳期间
@@ -34,8 +35,8 @@ Android 主界面承载完整互动，悬浮窗只承载基础互动，约束见
 - 帧调度（`PetApp._scheduleFrame`）：帧率上限低于屏幕刷新率时先 `setTimeout` 睡到下一帧前
   6ms，再用 rAF 对齐垂直同步，醒来的首个 vsync 直接渲染。不能只靠 rAF 空转判间隔：144Hz 屏
   每秒会唤醒 144 次而只渲染 30 次，rAF 时间戳又比当前时刻早几毫秒，按它判间隔会再多空转一帧。
-- Windows 穿透掩码要把画布读回 CPU：互动中 120ms 采样一次，静置 250ms（拖动期间跳过回读）；几何变化立即重采。
-  Rust 光标轮询线程（16ms）缓存窗口句柄、直接调 Win32 `IsWindowVisible`/`GetWindowRect`，
+- Windows 穿透掩码要把画布读回 CPU：互动中 120ms 采样一次，静置 250ms（拖动与弹球飞行期间跳过回读）；几何变化立即重采，画布与聊天入口矩形由 `ResizeObserver` + 脏标记缓存（桌面稳态每帧零回流），剪影按 LSB-first 位打包 Base64 传输（未变时 0 字节心跳）。
+  Rust 光标轮询线程（`hit_mask.rs`，16ms，全隐藏或 `GetCursorPos` 失败时退避至 100ms）缓存窗口句柄、直接调 Win32 `IsWindowVisible`/`GetWindowRect`，
   不走 tauri 的 `is_visible()`/`hwnd()`（每次都要投递到主线程再等结果）；向 `pet` 广播全局光标位置节流到 ~30Hz（32ms，静止每秒补发）。chat 窗掩码改由 `ResizeObserver` 与窗口原生事件驱动（保留 3000ms 兜底轮询），隐藏时暂停。
 - 渲染暂停：后台/熄屏时停止渲染循环（`PetApp.setPaused`）。
 
@@ -89,14 +90,15 @@ Android 桥（Kotlin `ShellBridge`）以 `addJavascriptInterface` 注入
 
 - `chat`、`settings`、`records`、`update`、`pendant` 都在 `tauri.conf.json` 随进程隐藏预创建；Windows
   命令线程不动态 `build()` 第二个 WebView2，避免已确认的死锁。
+- **隐藏窗口分层内存治理（`memory.rs`）**：`chat` / `settings` 隐藏时仅切 `SetMemoryUsageTargetLevel(LOW)` 保留零延迟打开与会话配置 iframe 保活；`records` / `update` / `pendant` 隐藏时关闭可见合成并 `TrySuspend`（不混用内存目标 API），显示前按代次守卫先 `Resume()` 后 `SetIsVisible(true)`（非 UI 线程同步等待落定），并在隐藏/启动落定后修剪主进程冷工作集。
 - `settings` 与 `records` 使用正常原生窗口，可移动、可调整大小；关闭请求被壳拦截
-  为隐藏，下次打开保留页面实例。`chat` 仍是透明、无边框、锁定跟随 pet 的伴侣窗。
+  为隐藏并走原生 DWM 淡入淡出（`window_anim.rs`），下次打开保留页面实例。`chat` 仍是透明、无边框、关闭系统 DWM 过渡并锁定跟随 pet 的伴侣窗（`chat_window.rs`）。
 - `records` 单独承载服务器时间线与托管配置的消息定位，避免长列表改变聊天伴侣窗
   的几何和点击穿透契约。
 - `update`（420×520）承载更新提示：pet 窗口透明穿透不能画 UI，检查结果经 Rust
   `show_update` 转交（事件 + 暂存兜底）。非强制时关闭即隐藏；强制更新关闭 =
-  退出应用（`mandatory` 标记由壳保存，见 main.rs `UpdateWindowState`）。
-- **游戏模式与弹球模式全局快捷键**：`GAME_MODE` 开启时强制桌宠窗口穿透并收起 `chat`（释放键盘焦点）；`pinballMode` 开启后拖动甩出桌宠按重力碰撞弹跳。二者共由同一快捷键线程注册（`RegisterHotKey`，默认分别为 `Ctrl+Alt+G` 与 `Ctrl+Alt+B`），设置页可自定义并通过 `sync_mode_hotkeys` 成对防冲突同步，托盘菜单实时展示当前组合与勾选状态。
+  退出应用（`mandatory` 标记由壳保存，见 `main.rs` `UpdateWindowState`）。
+- **游戏模式与弹球模式全局快捷键（`hotkey.rs` / `tray.rs`）**：`GAME_MODE` 开启时强制桌宠窗口穿透并收起 `chat`（释放键盘焦点）；`pinballMode` 开启后拖动甩出桌宠按重力碰撞弹跳。二者共由同一快捷键线程注册（`RegisterHotKey`，默认分别为 `Ctrl+Alt+G` 与 `Ctrl+Alt+B`），设置页可自定义并通过 `sync_mode_hotkeys` 成对防冲突同步，托盘菜单实时展示当前组合与勾选状态。
 
 ## 鼠标吊坠（仅 Windows）
 
@@ -144,4 +146,4 @@ Android 桥（Kotlin `ShellBridge`）以 `addJavascriptInterface` 注入
 | 聊天            | `chat` 跟随 pet；`records` 为独立窗          | 主界面 ChatView + 记录/设置页面栈；悬浮无聊天 |
 | 后台行为        | 常驻渲染                                     | 前台服务 + 通知；熄屏暂停              |
 | 自启            | 注册表 Run 键                                | BootReceiver (+ 悬浮窗权限门槛)        |
-| 单实例          | 会话级命名事件，后启动的进程唤醒首个实例显示桌宠后退出（main.rs `acquire_single_instance`） | 主 Activity `singleTask` |
+| 单实例          | 会话级命名事件，后启动的进程唤醒首个实例显示桌宠后退出（`platform.rs` `acquire_single_instance`） | 主 Activity `singleTask` |
