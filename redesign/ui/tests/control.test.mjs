@@ -325,11 +325,12 @@ function createDrawerHarness(platformName = 'tauri') {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
   }).outputText;
   const drawerExports = {};
+  const site = { stickersEnabled: true };
   const requireShim = spec => {
     if (spec === './control') return controlExports;
     if (spec === './config') return config;
     if (spec === './control-bridge') return { CONTROL_REQUEST_KEY: 'aliya_control_request' };
-    if (spec === './client') return { MskClient: class {} };
+    if (spec === './client') return { MskClient: class { async stickersEnabled() { return site.stickersEnabled; } } };
     if (spec === '../../platform') return { openUrl: async () => true, platform: platformName };
     if (spec === '../../toast') return { showToast() {} };
     if (spec === './control.css') return {};
@@ -360,9 +361,37 @@ function createDrawerHarness(platformName = 'tauri') {
   const handle = drawerExports.mountAgentControls(container, async () => {}, () => {});
   return {
     config, localStorage, seedSession, handle, drawer: drawerEl, slots: drawerEl._slots,
-    createdIframes, emitFromFrame, timers, headLinks, windowObj,
+    createdIframes, emitFromFrame, timers, headLinks, windowObj, site,
   };
 }
+
+test('站点关闭表情包功能时打开抽屉隐藏表情包页签，停在该页时切回模型页', async () => {
+  const h = createDrawerHarness('tauri');
+  h.seedSession('tk1', 'u1', 's1');
+  h.handle.open();
+  h.emitFromFrame(h.createdIframes[0], { type: 'misskey:agent-control:ready' });
+  h.emitFromFrame(h.createdIframes[0], { type: 'misskey:agent-control:authenticated' });
+  await new Promise(resolve => setImmediate(resolve));
+  const tab = id => h.slots.nav.children.find(b => b.dataset.panel === id);
+  assert.equal(tab('stickers').hidden, false);
+  tab('stickers').onclick();
+  assert.equal(tab('stickers').getAttribute('aria-pressed'), 'true');
+
+  h.site.stickersEnabled = false;
+  h.handle.close();
+  h.handle.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tab('stickers').hidden, true);
+  assert.equal(tab('model').getAttribute('aria-pressed'), 'true');
+  const panels = h.createdIframes[0].posts.filter(p => p.message.type === 'misskey:agent-control:set-panel').map(p => p.message.panel);
+  assert.equal(panels.at(-1), 'model');
+
+  h.site.stickersEnabled = true;
+  h.handle.close();
+  h.handle.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tab('stickers').hidden, false);
+});
 
 test('会话配置关闭后保留已认证 iframe，再次打开同会话免重连；手动重载才重建', () => {
   const h = createDrawerHarness('tauri');

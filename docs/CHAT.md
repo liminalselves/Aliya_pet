@@ -138,6 +138,8 @@ Aliya 角色与文风 ID 仍采用 `msk/client.ts` 的固定值，本地数据�
 创建第二个 WebView2 的死锁问题。抽屉不进入贴附桌宠的聊天窗，因此不改变其尺寸
 和跟随规则。
 提供模型、生图、主动消息、记忆、世界书、规则、表情包、对话风格、会话九个面板。
+与 MSK 一致，站点关闭表情包功能（`meta.agentStickerEnabled`）时隐藏「表情包」页签，
+停在该页时切回「模型」；每次打开抽屉现读，读取失败保持现状。
 
 协议权威来源：`C:/Users/35581/Desktop/misskey/docs/agent-control-embed.md`。
 宿主实现位于 `msk/control.ts`、`control-drawer.ts` 与 `control-bridge.ts`：
@@ -269,6 +271,8 @@ Aliya_web 相同。
   替换，非法规则跳过）、heart_rate 剥离并钳制 0-300、表情包
   （gif/apng 原图其余缩略图）、自定义 emoji、画图占位状态机
   （liveArrived 自动生成/历史只查状态）、MFM+Markdown、附件图片。
+  站点关闭表情包功能时，表情包与自定义 emoji 记号都按原文显示、分段不单独成页；
+  聊天窗进入会话、记录窗渲染时随其他请求并行现读开关，读取失败按开启处理。
   存储文本里的字面 `<br>` 等价换行（权威端 marked 当 HTML 放行；
   `render.ts` 在解析前还原成行，代码围栏内保持字面），其余 HTML
   仍全部转义。

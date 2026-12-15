@@ -242,22 +242,39 @@ export function mountAgentControls(container: HTMLElement, openRecords: () => Pr
     }
     startFrame(current, !drawer.open);
   };
+  const selectPanel = (id: ControlPanel) => {
+    if (panel === id) return;
+    panel = id;
+    if (frame?.setPanel(panel)) {
+      activate(); swapBody();
+    } else if (frame?.isLoading && frameSessionId === sessionId && frameUserId === userId) {
+      // 连接进行中切页签不销毁重连，认证完成后立即经 setPanel 切过去。
+      activate();
+    } else {
+      load();
+    }
+  };
+  let stickersTab: HTMLButtonElement | null = null;
   for (const [id, label] of Object.entries(CONTROL_PANELS)) {
     const tab = document.createElement('button'); tab.type = 'button'; tab.textContent = label; tab.dataset.panel = id;
-    tab.onclick = () => {
-      if (panel === id) return;
-      panel = id as ControlPanel;
-      if (frame?.setPanel(panel)) {
-        activate(); swapBody();
-      } else if (frame?.isLoading && frameSessionId === sessionId && frameUserId === userId) {
-        // 连接进行中切页签不销毁重连，认证完成后立即经 setPanel 切过去。
-        activate();
-      } else {
-        load();
-      }
-    };
+    tab.onclick = () => selectPanel(id as ControlPanel);
+    if (id === 'stickers') stickersTab = tab;
     nav.append(tab);
   }
+  let stickerCheck = 0;
+  /** 与 MSK 一致：站点关闭表情包功能时隐藏该页签，正停在该页时切回模型页。每次打开现读，读取失败保持现状。 */
+  const syncStickersTab = (token: string) => {
+    const check = ++stickerCheck;
+    new MskClient(token).stickersEnabled().then(enabled => {
+      if (check !== stickerCheck || !stickersTab || stickersTab.hidden === !enabled) return;
+      stickersTab.hidden = !enabled;
+      if (!enabled && panel === 'stickers') {
+        if (drawer.open) selectPanel('model');
+        else panel = 'model';
+      }
+      syncNavEdges();
+    }).catch(() => {});
+  };
   // 页签条隐藏了滚动条：触屏/触控板原生横滑可用，鼠标另补滚轮与拖动两条路径。
   nav.addEventListener('scroll', syncNavEdges, { passive: true });
   new ResizeObserver(syncNavEdges).observe(nav);
@@ -322,6 +339,7 @@ export function mountAgentControls(container: HTMLElement, openRecords: () => Pr
       load();
     }
     syncNavEdges();
+    syncStickersTab(current.token);
   };
   button.onclick = open;
   button.addEventListener('pointerenter', warm);
