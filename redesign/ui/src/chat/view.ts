@@ -675,16 +675,17 @@ export class ChatView {
     const client = new MskClient(this.auth.token);
     const api: MskApiCaller = (endpoint, body, s) => client.post('/' + endpoint, body, s);
     try {
-      const [detail, character, timeline] = await Promise.all([
+      const [detail, character, timeline, stickersEnabled] = await Promise.all([
         api<Record<string, unknown>>('agents/sessions/show', { sessionId: session.id }, signal),
         api<{ regexRules?: unknown }>('agents/characters/show', { characterId: session.characterId || ALIYA_CHARACTER_ID }, signal).catch(() => ({ regexRules: [] as unknown[] })),
         client.timeline(session.id, HISTORY_FETCH_LIMIT, signal),
+        client.stickersEnabled(signal).catch(() => true),
       ]);
       if (signal.aborted) return;
       this.activeSession = session;
       this.historyMayHaveMore = timeline.length >= HISTORY_FETCH_LIMIT;
       this.renderer = new MskMessageRenderer({ api, openUrl: url => { void openUrl(url); }, onImageClick: url => { void openUrl(url); },
-        regexRules: normalizeRegexRules(character.regexRules), resolveSticker: buildStickerResolver(normalizeCharacterStickers(detail.characterStickers)),
+        regexRules: normalizeRegexRules(character.regexRules), stickersEnabled, resolveSticker: buildStickerResolver(normalizeCharacterStickers(detail.characterStickers)),
         loadEmojis: s => fetchCustomEmojis(api, s), autoDraw: false,
         get showGeneratedImages() { return loadSettings().showGeneratedImages; } });
       this.controller.useProvider(new MskChatProvider(client, session.id));

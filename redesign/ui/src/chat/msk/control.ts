@@ -2,7 +2,7 @@ import { MSK_BASE } from './config';
 
 export const CONTROL_PANELS = {
   model: '模型', draw: '生图', proactive: '主动消息', memory: '记忆',
-  worldbook: '世界书', rules: '规则', style: '对话风格', operations: '会话',
+  worldbook: '世界书', rules: '规则', stickers: '表情包', style: '对话风格', operations: '会话',
 } as const;
 export type ControlPanel = keyof typeof CONTROL_PANELS;
 export interface ControlEvent { type: string; messageId?: string; url?: string; endpoint?: string; reason?: string; code?: string }
