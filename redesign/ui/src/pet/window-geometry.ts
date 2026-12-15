@@ -5,6 +5,7 @@ import type { PetSettings } from '../settings';
 import type { PinballBounds, PinballPhysics } from '../pinball';
 import type { BoxRect } from './hit-mask';
 import {
+  clampRestoredStagePosition,
   computeAndroidSnapTarget,
   snapAxis,
   type StaticBounds,
@@ -122,10 +123,23 @@ export async function applyDesktopGeometry(
   const stale = () => !opts.force && revision !== host.windowSettingsRevision;
   if (stale()) return;
   const m = await host.loadTauriWindow();
-  // 尺寸上限由显示器逻辑工作区推导；只限制尺寸，不限制窗口位置。
+  // 尺寸上限由显示器逻辑工作区推导；启动恢复位置若已完全落在所有已连接显示器之外则拉回主屏工作区。
   let mon: Monitor | null = null;
+  let primary: Monitor | null = null;
+  let monitors: Monitor[] = [];
   try {
-    mon = (await m.currentMonitor()) ?? (await m.primaryMonitor());
+    mon = (await m.currentMonitor()) ?? (typeof m.primaryMonitor === 'function' ? await m.primaryMonitor() : null);
+    if (restoredPosition) {
+      if (typeof m.availableMonitors === 'function') {
+        monitors = await m.availableMonitors().catch((): Monitor[] => []);
+      }
+      if (typeof m.primaryMonitor === 'function') {
+        primary = await m.primaryMonitor().catch((): Monitor | null => null);
+      }
+      if (monitors.length === 0 && (primary ?? mon)) {
+        monitors = [(primary ?? mon)!];
+      }
+    }
   } catch {
     mon = null;
   }
@@ -146,11 +160,30 @@ export async function applyDesktopGeometry(
   if (stale()) return;
   // 前后补偿使用同一变换状态，不能混入等待期间新请求的镜像或布局。
   const mirror = s.mirror;
-  // 保存的是舞台左上角：换算到给定外窗尺寸下的外窗左上角。
+  const toWorkArea = (item: Monitor | null | undefined) => item?.workArea
+    ? {
+        x: item.workArea.position.x,
+        y: item.workArea.position.y,
+        width: item.workArea.size.width,
+        height: item.workArea.size.height,
+      }
+    : null;
+  const workAreas = monitors.map(toWorkArea).filter((wa): wa is NonNullable<typeof wa> => wa !== null);
+  const fallbackWorkArea = toWorkArea(primary ?? mon ?? monitors[0]);
+  // 保存的是舞台左上角：换算到给定外窗尺寸下的外窗左上角；若所有显示器均不可见则钳回主屏。
   const restoredWindow = (size: { width: number; height: number }, sf: number) => {
     if (!restoredPosition) return null;
     const r = host.stageRect(s.scale, size.width, size.height, sf, mirror);
-    return { x: restoredPosition.x - Math.round(r.left), y: restoredPosition.y - Math.round(r.top) };
+    const safe = clampRestoredStagePosition({
+      x: restoredPosition.x,
+      y: restoredPosition.y,
+      width: r.width,
+      height: r.height,
+      scaleFactor: sf,
+      workAreas,
+      fallback: fallbackWorkArea,
+    });
+    return { x: safe.x - Math.round(r.left), y: safe.y - Math.round(r.top) };
   };
   const beforeFoot = host.windowFootOffset(beforeSize, mirror, chatOpen);
   const anchor = {

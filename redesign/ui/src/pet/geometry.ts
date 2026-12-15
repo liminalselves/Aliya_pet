@@ -227,6 +227,56 @@ export function computeAndroidSnapTarget(opts: {
   return { tx, ty };
 }
 
+export interface WorkAreaRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * 校验启动恢复的桌面舞台位置（物理 px）是否落在任一当前显示器工作区内；
+ * 若已完全出屏（或仅剩极窄透明边缘在屏内，例如拔掉副屏或改了分辨率），
+ * 则钳制回兜底显示器（优先主屏）的工作区内，避免启动后窗口落在屏幕外。
+ */
+export function clampRestoredStagePosition(opts: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  workAreas: readonly WorkAreaRect[];
+  fallback: WorkAreaRect | null;
+}): { x: number; y: number; clamped: boolean } {
+  const { x, y, width, height, scaleFactor, workAreas, fallback } = opts;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || workAreas.length === 0) {
+    return { x, y, clamped: false };
+  }
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const sf = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  // 至少保留舞台宽/高的 25%（上限 64 CSS px）落在某个工作区内，避免仅透明余量擦边时误判为可见。
+  const minVisW = Math.min(w * 0.25, 64 * sf);
+  const minVisH = Math.min(h * 0.25, 64 * sf);
+  for (const wa of workAreas) {
+    if (!(wa.width > 0) || !(wa.height > 0)) continue;
+    const overlapW = Math.min(x + w, wa.x + wa.width) - Math.max(x, wa.x);
+    const overlapH = Math.min(y + h, wa.y + wa.height) - Math.max(y, wa.y);
+    if (overlapW >= minVisW && overlapH >= minVisH) {
+      return { x, y, clamped: false };
+    }
+  }
+  const target = fallback ?? workAreas.find(wa => wa.width > 0 && wa.height > 0);
+  if (!target) return { x, y, clamped: false };
+  const maxX = Math.max(target.x, target.x + target.width - w);
+  const maxY = Math.max(target.y, target.y + target.height - h);
+  return {
+    x: Math.round(Math.min(Math.max(x, target.x), maxX)),
+    y: Math.round(Math.min(Math.max(y, target.y), maxY)),
+    clamped: true,
+  };
+}
+
 /** 计算上报给 Rust `sync_chat_anchor` 的归一化角色可见矩形。 */
 export function computeChatAnchorNorm(opts: {
   rect: BoxRect;

@@ -869,7 +869,8 @@ export class PetApp {
     this._applyPetDisplay(s);
     const positionRevision = this._windowPositionRevision ?? 0;
     const revision = ++this._windowSettingsRevision;
-    const restoredPosition = restoreWindow && s.posX != null && s.posY != null
+    const restoredPosition = restoreWindow && typeof s.posX === 'number' && Number.isFinite(s.posX)
+      && typeof s.posY === 'number' && Number.isFinite(s.posY)
       ? { x: s.posX, y: s.posY } : null;
     if (!isEmbed) saveSettings(s);
 

@@ -947,3 +947,100 @@ test('Windows 固定容量外窗：缩放只改窗内舞台，脚底浮点不动
   assert.ok(anchors.length > 0, 'chat 锚点随显示比例更新');
   } finally { globalThis.performance.now = perf; }
 });
+
+test('启动恢复防出屏：拔掉副屏或分辨率缩小时自动拉回主屏并覆写存档，多屏仍连接时保留原副屏位置', async () => {
+  const { clampRestoredStagePosition } = load('pet/geometry');
+  const primaryWa = { x: 0, y: 0, width: 2560, height: 1528 };
+  const leftWa = { x: -1920, y: 0, width: 1920, height: 1080 };
+
+  const clamp = args => ({ ...clampRestoredStagePosition(args) });
+  // 1. 拔掉左侧副屏后单屏启动：原负坐标完全出屏 -> 拉回主屏工作区内
+  assert.deepEqual(
+    clamp({ x: -845, y: 274, width: 400, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 0, y: 274, clamped: true },
+  );
+  // 2. 仅剩极窄透明边缘（20px）落在屏内 -> 仍视为出屏并拉回
+  assert.deepEqual(
+    clamp({ x: -380, y: 200, width: 400, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 0, y: 200, clamped: true },
+  );
+  // 3. 分辨率从高分屏缩小：原右下角坐标贴边拉回新屏幕右下角
+  assert.deepEqual(
+    clamp({ x: 3200, y: 1800, width: 400, height: 600, scaleFactor: 1, workAreas: [{ x: 0, y: 0, width: 1920, height: 1040 }], fallback: { x: 0, y: 0, width: 1920, height: 1040 } }),
+    { x: 1520, y: 440, clamped: true },
+  );
+  // 4. 左侧副屏仍在连接中：保留副屏位置不误拉回
+  assert.deepEqual(
+    clamp({ x: -1000, y: 300, width: 400, height: 600, scaleFactor: 1.5, workAreas: [leftWa, primaryWa], fallback: primaryWa }),
+    { x: -1000, y: 300, clamped: false },
+  );
+
+  // 5. 端到端通过 applyDesktopGeometry 验证单屏拉回并覆写 localStorage，以及多屏保留
+  const runStartupRestore = async (monitors, savedPos) => {
+    const sf = 1.5;
+    let pos = { x: 0, y: 0 };
+    let size = { width: Math.round(400 * sf), height: Math.round(600 * sf) };
+    const saved = [];
+    const primary = monitors.find(m => m.primary) ?? monitors[0];
+    const api = {
+      currentMonitor: async () => primary,
+      primaryMonitor: async () => primary,
+      availableMonitors: async () => monitors,
+      PhysicalPosition: class { constructor(x, y) { this.x = x; this.y = y; } },
+    };
+    const core = {
+      invoke: async (cmd, args) => {
+        if (cmd === 'set_pet_bounds') { pos = { x: args.x, y: args.y }; size = { width: args.w, height: args.h }; }
+      },
+    };
+    const settingsMod = load('settings');
+    const { PetApp } = load('pet-app', {
+      '@tauri-apps/api/window': api, '@tauri-apps/api/core': core,
+      './platform': { platform: 'tauri' },
+      './settings': { ...settingsMod, saveSettings: s => saved.push({ ...s }) },
+    }, {
+      document: { body: { classList: { toggle() {}, remove() {} }, dataset: {}, style: {} } },
+      window: { get innerWidth() { return size.width / sf; }, get innerHeight() { return size.height / sf; } },
+      requestAnimationFrame: fn => setImmediate(() => fn(0)),
+    });
+    const app = Object.create(PetApp.prototype);
+    Object.assign(app, {
+      _windowSettingsRevision: 0, _windowSettingsTask: Promise.resolve(), _windowResizeRemainder: { x: 0, y: 0 },
+      _settings: { ...settingsMod.DEFAULT_SETTINGS, scale: 0.5, posX: savedPos.x, posY: savedPos.y },
+      _baseFpsCap: 30, _hitAreas: {}, _chatView: null, _winPhysX: 0, _winPhysY: 0, _scaleFactor: sf, _metricsSynced: true,
+      _model: { isReady: () => true, boundsH: 1.1, boundsAspect: 0.5 / 1.1,
+        getStaticBounds: () => ({ minX: -0.2, maxX: 0.3, minY: -0.6, maxY: 0.5 }) },
+      _baseWindowSize: () => ({ baseW: 400, baseH: 600 }), _cancelSnapAnimation() {}, setFpsCap() {}, setMirrored() {},
+      _scaleLimitsFrom: () => ({ minS: 0.2, maxS: 1.5 }), _syncChatAnchor() {}, _broadcastSettings() {},
+      _tauriWindow: {
+        setAlwaysOnTop: async () => {},
+        outerPosition: async () => ({ ...pos }),
+        innerSize: async () => ({ ...size }),
+        outerSize: async () => ({ ...size }),
+        scaleFactor: async () => sf,
+        setPosition: async target => { pos = { x: target.x, y: target.y }; },
+      },
+    });
+    app.applySettings(app._settings, true);
+    await app._windowSettingsTask;
+    return { pos, size, stage: app._physStageRect(size), saved: saved.at(-1) };
+  };
+
+  const single = await runStartupRestore(
+    [{ primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } }],
+    { x: -845, y: 274 },
+  );
+  assert.equal(single.saved.posX, 0, '单屏下左侧出屏舞台应被拉回主屏左边缘');
+  assert.equal(single.saved.posY, 274);
+  assert.equal(single.pos.x + Math.round(single.stage.left), 0);
+
+  const dual = await runStartupRestore(
+    [
+      { primary: false, scaleFactor: 1.5, workArea: { position: { x: -1920, y: 0 }, size: { width: 1920, height: 1080 } } },
+      { primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } },
+    ],
+    { x: -1000, y: 300 },
+  );
+  assert.equal(dual.saved.posX, -1000, '副屏仍连接时应原样保留副屏位置');
+  assert.equal(dual.saved.posY, 300);
+});
