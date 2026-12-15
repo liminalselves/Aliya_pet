@@ -493,6 +493,7 @@ export class CubismRenderer_WebGL extends CubismRenderer {
    * @param maskBufferCount バッファの生成数
    */
   public initialize(model: CubismModel, maskBufferCount = 1): void {
+    this.resetCachedBuffers();
     if (model.isUsingMasking()) {
       this._drawableClippingManager = new CubismClippingManager_WebGL(); // クリッピングマスク・バッファ前処理方式を初期化
       this._drawableClippingManager.initializeForDrawable(
@@ -712,33 +713,8 @@ export class CubismRenderer_WebGL extends CubismRenderer {
     this.gl.deleteBuffer(this._bufferData.index);
     this._bufferData.index = null;
     this._bufferData = null;
-    if (this._drawableBuffers != null) {
-      for (let i = 0; i < this._drawableBuffers.length; i++) {
-        const entry = this._drawableBuffers[i];
-        if (!entry) continue;
-        if (entry.vertex) this.gl.deleteBuffer(entry.vertex);
-        if (entry.uv) this.gl.deleteBuffer(entry.uv);
-        if (entry.index) this.gl.deleteBuffer(entry.index);
-      }
-      this._drawableBuffers.length = 0;
-      this._drawableBuffers = null;
-    }
-    if (this._quadIndexBuffer) {
-      this.gl.deleteBuffer(this._quadIndexBuffer);
-      this._quadIndexBuffer = null;
-    }
-    if (this._quadVertexBuffer) {
-      this.gl.deleteBuffer(this._quadVertexBuffer);
-      this._quadVertexBuffer = null;
-    }
-    if (this._quadUvBuffer) {
-      this.gl.deleteBuffer(this._quadUvBuffer);
-      this._quadUvBuffer = null;
-    }
-    if (this._quadReverseUvBuffer) {
-      this.gl.deleteBuffer(this._quadReverseUvBuffer);
-      this._quadReverseUvBuffer = null;
-    }
+    this.resetCachedBuffers();
+    this._drawableBuffers = null;
 
     this._textures = null;
 
@@ -1668,6 +1644,7 @@ export class CubismRenderer_WebGL extends CubismRenderer {
    * glの設定
    */
   public startUp(gl: WebGLRenderingContext | WebGL2RenderingContext): void {
+    this.resetCachedBuffers();
     this.gl = gl;
 
     if (this._drawableClippingManager) {
@@ -1781,6 +1758,44 @@ export class CubismRenderer_WebGL extends CubismRenderer {
   _currentOffscreen: CubismOffscreenRenderTarget_WebGL | null; // 現在のオフスクリーン
 
   _modelRootFbo: WebGLFramebuffer; // モデルのルートフレームバッファ
+
+  /** 释放并重置所有本地缓存的 Drawable/Quad VBO（切换 GL 上下文、重绑模型或销毁时调用）。 */
+  private resetCachedBuffers(): void {
+    const gl = this.gl;
+    const canDelete =
+      gl != null && (typeof gl.isContextLost !== 'function' || !gl.isContextLost());
+    if (this._drawableBuffers != null) {
+      if (canDelete) {
+        for (let i = 0; i < this._drawableBuffers.length; i++) {
+          const entry = this._drawableBuffers[i];
+          if (!entry) continue;
+          if (entry.vertex) gl.deleteBuffer(entry.vertex);
+          if (entry.uv) gl.deleteBuffer(entry.uv);
+          if (entry.index) gl.deleteBuffer(entry.index);
+        }
+      }
+      this._drawableBuffers.length = 0;
+    } else {
+      this._drawableBuffers = [];
+    }
+    if (this._quadIndexBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadIndexBuffer);
+      this._quadIndexBuffer = null;
+    }
+    if (this._quadVertexBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadVertexBuffer);
+      this._quadVertexBuffer = null;
+    }
+    if (this._quadUvBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadUvBuffer);
+      this._quadUvBuffer = null;
+    }
+    if (this._quadReverseUvBuffer) {
+      if (canDelete) gl.deleteBuffer(this._quadReverseUvBuffer);
+      this._quadReverseUvBuffer = null;
+    }
+    this._drawFrameId = 0;
+  }
 
   /** 按 Drawable 索引复用独立 VBO（静态 UV/Index 只上传一次，动态顶点走 bufferSubData）。 */
   public getDrawableBuffers(index: number): {

@@ -50,12 +50,18 @@ document.addEventListener('visibilitychange', () => {
 
 // 桌面端预创建隐藏窗保持 isOpen=false，静默完成会话恢复；等原生窗口真正打开再展开视图，
 // 避免隐藏态里把 .gal-panel 设为可见并触发退场计时器残留加载占位。
-if (platform !== 'tauri') view.setOpen(true);
-view.start();
+if (platform !== 'tauri') {
+  view.setOpen(true);
+  view.start();
+}
 if (platform === 'tauri') {
   const { invoke } = await import('@tauri-apps/api/core');
   const { emitTo, listen } = await import('@tauri-apps/api/event');
   const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  // 在 view.start() 与监听安装前先绑定表演回调，避免启动早期的重播指令丢失首段 cue。
+  controller.onCue = cue => { void invoke('send_chat_cue', { cue }).catch(() => {}); };
+  controller.onCancelPerformance = () => { void emitTo('pet', 'chat-cancel', {}); };
+  view.start();
   // 原生窗口开关是权威状态：× 会让 ChatView 进入关闭态，下一次原生 show
   // 必须同步恢复，否则只会露出内嵌模式的备用小按钮。
   // chat-state 会随 busy/typing 变化全量重播，只在 open 跳变时动作；
@@ -106,9 +112,6 @@ if (platform === 'tauri') {
   if (await getCurrentWindow().isVisible().catch(() => false)) {
     applyWindowOpen(true);
   }
-  // 表演提示经壳广播（chat-cue 全局事件），保证 pet 即使未聚焦也能收到。
-  controller.onCue = cue => { void invoke('send_chat_cue', { cue }).catch(() => {}); };
-  controller.onCancelPerformance = () => { void emitTo('pet', 'chat-cancel', {}); };
   // 补间结束补报命中掩码（过渡期间由低频轮询兜底）。
   document.addEventListener('transitionend', e => {
     if ((e.target as Element | null)?.classList?.contains('chat-shell')) relayHitMask();
@@ -125,40 +128,65 @@ function startHitMaskRelay(isOpen: () => boolean): () => void {
   const COLS = 64;
   let lastKey = '';
   let pending = false;
+  let inFlight = false;
+  let dirty = false;
   const relay = async () => {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    const win = getCurrentWindow();
-    // 物理尺寸取原生外窗：页面可能被壳 set_zoom 缩放，innerWidth × scaleFactor 不再等于窗口像素。
-    const [pos, size] = await Promise.all([win.outerPosition(), win.outerSize()]);
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const rects: DOMRect[] = [];
-    for (const el of document.querySelectorAll<HTMLElement>('.gal-panel, .chat-composer')) {
-      if (el.offsetParent === null) continue; // hidden 或不可见
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) rects.push(r);
+    if (inFlight) {
+      dirty = true;
+      return;
     }
-    const key = JSON.stringify([pos.x, pos.y, size.width, size.height, w, h, rects.map(r => [r.left | 0, r.top | 0, r.width | 0, r.height | 0])]);
-    if (key === lastKey) return;
-    lastKey = key;
-    const rows = Math.max(1, Math.round((COLS * h) / Math.max(1, w)));
-    const data = new Uint8Array(COLS * rows);
-    for (const r of rects) {
-      const x0 = Math.max(0, Math.floor((r.left / w) * COLS));
-      const x1 = Math.min(COLS - 1, Math.floor((r.right / w) * COLS));
-      const y0 = Math.max(0, Math.floor((r.top / h) * rows));
-      const y1 = Math.min(rows - 1, Math.floor((r.bottom / h) * rows));
-      for (let gy = y0; gy <= y1; gy++) for (let gx = x0; gx <= x1; gx++) data[gy * COLS + gx] = 1;
+    inFlight = true;
+    try {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      if (!(w > 0) || !(h > 0)) return;
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      // 物理尺寸取原生外窗：页面可能被壳 set_zoom 缩放，innerWidth × scaleFactor 不再等于窗口像素。
+      const [pos, size] = await Promise.all([win.outerPosition(), win.outerSize()]);
+      const rects: DOMRect[] = [];
+      for (const el of document.querySelectorAll<HTMLElement>('.gal-panel, .chat-composer')) {
+        if (el.offsetParent === null) continue; // hidden 或不可见
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) rects.push(r);
+      }
+      const key = JSON.stringify([pos.x, pos.y, size.width, size.height, w, h, rects.map(r => [r.left | 0, r.top | 0, r.width | 0, r.height | 0])]);
+      if (key === lastKey) return;
+      const rows = Math.max(1, Math.round((COLS * h) / Math.max(1, w)));
+      const data = new Uint8Array(COLS * rows);
+      for (const r of rects) {
+        const x0 = Math.max(0, Math.floor((r.left / w) * COLS));
+        const x1 = Math.min(COLS - 1, Math.floor((r.right / w) * COLS));
+        const y0 = Math.max(0, Math.floor((r.top / h) * rows));
+        const y1 = Math.min(rows - 1, Math.floor((r.bottom / h) * rows));
+        for (let gy = y0; gy <= y1; gy++) for (let gx = x0; gx <= x1; gx++) data[gy * COLS + gx] = 1;
+      }
+      const { invoke: call } = await import('@tauri-apps/api/core');
+      lastKey = key;
+      try {
+        await call('update_hit_mask', {
+          label: 'chat', cols: COLS, rows, dataBits: packHitMaskBitsBase64(data),
+          interacting: false, sticky: true,
+          winX: pos.x, winY: pos.y,
+          winW: size.width, winH: size.height,
+        });
+      } catch {
+        // 单次 IPC 失败清空缓存键，避免后续轮询因 key 相同而永久跳过重发。
+        lastKey = '';
+      }
+    } finally {
+      inFlight = false;
+      if (dirty) {
+        dirty = false;
+        schedule();
+      }
     }
-    const { invoke: call } = await import('@tauri-apps/api/core');
-    await call('update_hit_mask', {
-      label: 'chat', cols: COLS, rows, dataBits: packHitMaskBitsBase64(data),
-      interacting: false, sticky: true,
-      winX: pos.x, winY: pos.y,
-      winW: size.width, winH: size.height,
-    }).catch(() => {});
   };
   const schedule = () => {
+    if (inFlight) {
+      dirty = true;
+      return;
+    }
     if (pending) return;
     pending = true;
     requestAnimationFrame(() => { pending = false; void relay(); });

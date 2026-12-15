@@ -26,7 +26,8 @@ Android 主界面承载完整互动，悬浮窗只承载基础互动，约束见
 ## 渲染层（官方 Cubism Web SDK 5-r.5）
 
 - **Framework**（TypeScript）+ **Core** 6.0.1（wasm，内嵌于
-  `live2dcubismcore.js`），取自 `third_party/cubism-web-sdk/`。
+  `live2dcubismcore.js`），取自 `third_party/cubism-web-sdk/`。其中 `Framework/src/rendering/cubismrenderer_webgl.ts`
+  与 `cubismshader_webgl.ts` 含项目本地补丁：按 Drawable 复用独立 VBO（静态 UV/Index 单次上传、动态顶点走 `bufferSubData`、同帧多 pass 跳过重复上传）、离屏 Quad 静态 VBO 缓存及上下文/模型重建时自动重置，以及 `isShaderLoaded()` 着色器就绪探针（升级上游 SDK 时需保留）。
 - Vite 别名 `@framework/*` 指向 `third_party/cubism-web-sdk/Framework/src`。
 - WebGL2 画布，30fps 帧率上限（URL 参数 `?fps=N` 可调）；非省电模式下拖动、抚摸、点击反应期间及结束后 400ms
   临时 60fps；省电模式保持 15fps（`LiftPose` 拆分子步且拖动跳过 GPU 回读，保证画面与位置对齐）。弹球模式弹跳期间

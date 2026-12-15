@@ -16,6 +16,7 @@ This repository ships no open-source license: the code and project contributions
 ## Live2D 许可要点 / Live2D licensing notes
 
 - **Framework 与 Cubism WebGL 着色器**适用 [Live2D Open Software License](https://www.live2d.com/eula/live2d-open-software-license-agreement_en.html)。
+- **Framework 本地修改说明**：本项目在 `third_party/cubism-web-sdk/Framework/src/rendering/cubismrenderer_webgl.ts` 与 `cubismshader_webgl.ts` 上应用了本地性能与状态补丁（按 Drawable 复用独立 VBO、离屏 Quad 静态 VBO 缓存与上下文/模型切换重置、以及 `CubismRenderer_WebGL.isShaderLoaded()` 状态探针）。升级上游 Cubism Web SDK 时须保留或重新合并上述改动。
 - **Cubism Core**（含前端副本）适用 [Live2D Proprietary Software License](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html)，不适用上述开放软件许可。
 - 最近一个会计年度销售额达到或超过 **1000 万日元** 的事业主体，须另行取得 **Cubism SDK Release License**：<https://www.live2d.com/en/download/cubism-sdk/release-license/>
 - 再分发 Cubism Core 时只能使用 Live2D 指定的可再分发文件，清单见 `third_party/cubism-web-sdk/Core/RedistributableFiles.txt`。

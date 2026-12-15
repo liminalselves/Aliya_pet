@@ -22,6 +22,7 @@ export interface HitMaskHost {
   readonly interactionBusy: boolean;
   readonly actionPlaying?: boolean;
   readonly catEarTransitioning?: boolean;
+  readonly scaleTweening?: boolean;
   readonly fullClickThrough?: boolean;
   readonly catEarsVisible?: boolean;
   readonly winPhysX: number;
@@ -114,8 +115,8 @@ export function buildHitMaskGeometryKey(
   const r = host.hitMaskRect ?? { left: 0, top: 0, width: 0, height: 0 };
   // 启动提示出现/移除、镜像或猫耳开关也改变可点区域，计入几何键即可立即重采样，不等低频采样周期。
   return [
-    host.winPhysX,
-    host.winPhysY,
+    Math.round(host.winPhysX),
+    Math.round(host.winPhysY),
     window.innerWidth,
     window.innerHeight,
     host.scaleFactor,
@@ -239,8 +240,8 @@ export function publishHitMask(
     interacting: host.hitMaskInteracting,
     // 与真实 Alpha 掩码共用通信；完全穿透仅放行聊天按钮，不放行人物。
     launcherRect,
-    winX: host.winPhysX,
-    winY: host.winPhysY,
+    winX: Math.round(host.winPhysX),
+    winY: Math.round(host.winPhysY),
     winW: Math.round(window.innerWidth * host.scaleFactor),
     winH: Math.round(window.innerHeight * host.scaleFactor),
     // 掩码区域（相对客户区左上角的物理 px）；区域外壳侧一律穿透。
@@ -285,10 +286,13 @@ export function maybeSendHitMask(host: HitMaskHost, canvasRect?: BoxRect): void 
     }
 
     const earTransitioning = Boolean(host.catEarTransitioning);
-    const poseTransient = Boolean(host.actionPlaying || host.interactionBusy || interacting || earTransitioning);
+    const scaleTweening = Boolean(host.scaleTweening);
+    const poseTransient = Boolean(
+      host.actionPlaying || host.interactionBusy || interacting || earTransitioning || scaleTweening
+    );
 
-    // 猫耳淡入淡出期间先等淡变完成再采一次，避免采到半透明过渡态。
-    if (earTransitioning) {
+    // 猫耳淡入淡出与缩放补间期间先等过渡完成再采一次，避免锁死半透明或旧尺寸轮廓。
+    if (earTransitioning || scaleTweening) {
       host.hitMaskPendingRest = true;
       if (hasMask && !geometryChanged) return;
     }

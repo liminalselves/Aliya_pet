@@ -232,11 +232,12 @@ export interface WorkAreaRect {
   y: number;
   width: number;
   height: number;
+  scaleFactor?: number;
 }
 
 /**
  * 校验启动恢复的桌面舞台位置（物理 px）是否落在任一当前显示器工作区内；
- * 若已完全出屏（或仅剩极窄透明边缘在屏内，例如拔掉副屏或改了分辨率），
+ * 若已完全出屏（或仅剩透明渲染余量擦边，例如拔掉副屏或改了分辨率），
  * 则钳制回兜底显示器（优先主屏）的工作区内，避免启动后窗口落在屏幕外。
  */
 export function clampRestoredStagePosition(opts: {
@@ -245,23 +246,40 @@ export function clampRestoredStagePosition(opts: {
   width: number;
   height: number;
   scaleFactor: number;
+  renderMarginRatio?: number;
   workAreas: readonly WorkAreaRect[];
   fallback: WorkAreaRect | null;
 }): { x: number; y: number; clamped: boolean } {
   const { x, y, width, height, scaleFactor, workAreas, fallback } = opts;
-  if (!Number.isFinite(x) || !Number.isFinite(y) || workAreas.length === 0) {
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    workAreas.length === 0
+  ) {
     return { x, y, clamped: false };
   }
   const w = Math.max(1, width);
   const h = Math.max(1, height);
-  const sf = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
-  // 至少保留舞台宽/高的 25%（上限 64 CSS px）落在某个工作区内，避免仅透明余量擦边时误判为可见。
-  const minVisW = Math.min(w * 0.25, 64 * sf);
-  const minVisH = Math.min(h * 0.25, 64 * sf);
+  const defaultSf = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  // 扣除舞台四周透明渲染余量后校验实体重叠，避免大缩放下仅透明留白擦边被误判为可见。
+  const marginRatio = Number.isFinite(opts.renderMarginRatio) && opts.renderMarginRatio! > 1
+    ? opts.renderMarginRatio!
+    : 1;
+  const padW = marginRatio > 1 ? (w * (1 - 1 / marginRatio)) / 2 : 0;
+  const padH = marginRatio > 1 ? (h * (1 - 1 / marginRatio)) / 2 : 0;
+  const cx = x + padW;
+  const cy = y + padH;
+  const cw = Math.max(1, w - 2 * padW);
+  const ch = Math.max(1, h - 2 * padH);
   for (const wa of workAreas) {
     if (!(wa.width > 0) || !(wa.height > 0)) continue;
-    const overlapW = Math.min(x + w, wa.x + wa.width) - Math.max(x, wa.x);
-    const overlapH = Math.min(y + h, wa.y + wa.height) - Math.max(y, wa.y);
+    const waSf = Number.isFinite(wa.scaleFactor) && wa.scaleFactor! > 0 ? wa.scaleFactor! : defaultSf;
+    const minVisW = Math.min(cw * 0.25, 64 * waSf);
+    const minVisH = Math.min(ch * 0.25, 64 * waSf);
+    const overlapW = Math.min(cx + cw, wa.x + wa.width) - Math.max(cx, wa.x);
+    const overlapH = Math.min(cy + ch, wa.y + wa.height) - Math.max(cy, wa.y);
     if (overlapW >= minVisW && overlapH >= minVisH) {
       return { x, y, clamped: false };
     }

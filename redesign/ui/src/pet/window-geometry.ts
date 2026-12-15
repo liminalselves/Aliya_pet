@@ -130,13 +130,20 @@ export async function applyDesktopGeometry(
   try {
     mon = (await m.currentMonitor()) ?? (typeof m.primaryMonitor === 'function' ? await m.primaryMonitor() : null);
     if (restoredPosition) {
+      let monitorsLoaded = true;
       if (typeof m.availableMonitors === 'function') {
-        monitors = await m.availableMonitors().catch((): Monitor[] => []);
+        try {
+          monitors = await m.availableMonitors();
+        } catch {
+          // 枚举全部显示器异常时不能退回仅校验主屏，否则会误伤并覆盖合法副屏存档。
+          monitors = [];
+          monitorsLoaded = false;
+        }
       }
       if (typeof m.primaryMonitor === 'function') {
         primary = await m.primaryMonitor().catch((): Monitor | null => null);
       }
-      if (monitors.length === 0 && (primary ?? mon)) {
+      if (monitorsLoaded && monitors.length === 0 && (primary ?? mon)) {
         monitors = [(primary ?? mon)!];
       }
     }
@@ -166,6 +173,7 @@ export async function applyDesktopGeometry(
         y: item.workArea.position.y,
         width: item.workArea.size.width,
         height: item.workArea.size.height,
+        scaleFactor: item.scaleFactor,
       }
     : null;
   const workAreas = monitors.map(toWorkArea).filter((wa): wa is NonNullable<typeof wa> => wa !== null);
@@ -180,10 +188,11 @@ export async function applyDesktopGeometry(
       width: r.width,
       height: r.height,
       scaleFactor: sf,
+      renderMarginRatio: host.renderMarginRatio,
       workAreas,
       fallback: fallbackWorkArea,
     });
-    return { x: safe.x - Math.round(r.left), y: safe.y - Math.round(r.top) };
+    return { x: Math.round(safe.x) - Math.round(r.left), y: Math.round(safe.y) - Math.round(r.top) };
   };
   const beforeFoot = host.windowFootOffset(beforeSize, mirror, chatOpen);
   const anchor = {

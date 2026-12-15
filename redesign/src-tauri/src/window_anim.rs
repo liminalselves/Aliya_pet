@@ -601,7 +601,7 @@ fn show_window_animated_win(app: &AppHandle, win: &WebviewWindow) {
     let _ = win.show();
     let _ = win.set_focus();
 
-    spawn_anim_loop(app.clone(), label, hwnd as isize, plan, AnimDirection::Show);
+    spawn_anim_loop(app.clone(), label, hwnd as isize, plan, AnimDirection::Show, None);
 }
 
 #[cfg(windows)]
@@ -613,6 +613,8 @@ fn hide_window_animated_win(app: &AppHandle, win: &WebviewWindow) {
     };
 
     let label = win.label().to_string();
+    // 必须在发起隐藏前快照代次：防止并发 resume_window 先递增代次后被收尾路径误读为最新代次。
+    let hide_epoch = crate::memory::current_epoch(&label);
     let manager = app.state::<WindowAnimManager>().inner().clone();
 
     let Ok(hwnd_raw) = win.hwnd() else {
@@ -640,7 +642,7 @@ fn hide_window_animated_win(app: &AppHandle, win: &WebviewWindow) {
             }
             SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
         }
-        crate::memory::suspend_window(win);
+        crate::memory::suspend_window_if_epoch(win, hide_epoch);
         crate::memory::trim_process_working_set();
         return;
     }
@@ -669,7 +671,14 @@ fn hide_window_animated_win(app: &AppHandle, win: &WebviewWindow) {
         unsafe { prepare_layered_window(hwnd, plan.start_alpha) };
     }
 
-    spawn_anim_loop(app.clone(), label, hwnd as isize, plan, AnimDirection::Hide);
+    spawn_anim_loop(
+        app.clone(),
+        label,
+        hwnd as isize,
+        plan,
+        AnimDirection::Hide,
+        Some(hide_epoch),
+    );
 }
 
 #[cfg(windows)]
@@ -679,6 +688,7 @@ fn spawn_anim_loop(
     hwnd_val: isize,
     plan: PlannedTransition,
     direction: AnimDirection,
+    hide_epoch: Option<u64>,
 ) {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -813,7 +823,9 @@ fn spawn_anim_loop(
                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                             );
                         }
-                        crate::memory::suspend_window(&win);
+                        if let Some(epoch) = hide_epoch {
+                            crate::memory::suspend_window_if_epoch(&win, epoch);
+                        }
                         crate::memory::trim_process_working_set();
                     }
                 }

@@ -164,24 +164,31 @@ test('正则显示规则：按角色与 hide 效果过滤、按数组顺序串�
     { id: 'redos3', pattern: '((a+))+$', targets: ['assistant'], effects: ['hide'] },
     { id: 'redos4', pattern: '(a{2,3}){2,}', targets: ['assistant'], effects: ['hide'] },
     { id: 'redos5', pattern: '(?:\\d{2,}-)+', targets: ['assistant'], effects: ['hide'] },
+    { id: 'redos6', pattern: '(a+){2}', targets: ['assistant'], effects: ['hide'] },
+    { id: 'redos7', pattern: '(\\u{3000}+)+', targets: ['assistant'], effects: ['hide'] },
     { id: 'toolong', pattern: 'a'.repeat(600), targets: ['assistant'], effects: ['hide'] },
   ]);
   assert.equal(dangerous.length, 0);
-  // 字符类 [...] 与转义括号/量词不应被误判为嵌套量词；仅作用于 LLM 上下文的 aiInvisible 规则不受客户端 ReDoS 过滤误伤
+  // 字符类 [...]、转义括号/量词、Unicode 花括号转义与定长 {n} 不应被误判为嵌套量词；
+  // 仅作用于 LLM 上下文的 aiInvisible 规则不受客户端 ReDoS 过滤误伤
   const safeAndAiOnly = normalizeRegexRules([
     { id: 'charclass', pattern: '([a+])+', targets: ['assistant'], effects: ['hide'] },
     { id: 'escaped', pattern: '(\\(a\\+\\))+', targets: ['assistant'], effects: ['hide'] },
     { id: 'nonrepeat', pattern: '(a{1})+', targets: ['assistant'], effects: ['hide'] },
+    { id: 'unicode-brace', pattern: '(\\u{3000}| )+', targets: ['assistant'], effects: ['hide'] },
+    { id: 'fixed-quant', pattern: '(\\d{2}-){2}', targets: ['assistant'], effects: ['hide'] },
     { id: 'ai-only-nested', pattern: '(a+)+$', targets: ['assistant'], effects: ['aiInvisible'] },
     { id: 'ai-only-long', pattern: 'a'.repeat(600), targets: ['assistant'], effects: ['aiInvisible'] },
     { id: 'ai-only-invalid', pattern: '(', targets: ['assistant'], effects: ['aiInvisible'] },
   ]);
   assert.deepEqual(
     Array.from(safeAndAiOnly.map(r => r.id)),
-    ['charclass', 'escaped', 'nonrepeat', 'ai-only-nested', 'ai-only-long'],
+    ['charclass', 'escaped', 'nonrepeat', 'unicode-brace', 'fixed-quant', 'ai-only-nested', 'ai-only-long'],
   );
   assert.equal(applyDisplayRules('a+a+!', [safeAndAiOnly[0]], 'assistant'), '!');
   assert.equal(applyDisplayRules('(a+)(a+)ok', [safeAndAiOnly[1]], 'assistant'), 'ok');
+  assert.equal(applyDisplayRules('\u3000 ok', [safeAndAiOnly[3]], 'assistant'), 'ok');
+  assert.equal(applyDisplayRules('12-34-end', [safeAndAiOnly[4]], 'assistant'), 'end');
   const redosInput = 'a'.repeat(40) + '!';
   assert.equal(
     applyDisplayRules(redosInput, [{ id: 'raw', pattern: '(a+)+$', targets: ['assistant'], effects: ['hide'] }], 'assistant'),
@@ -672,4 +679,150 @@ test('GAL 播放跳过首段 cue 空白与 0/N 页码，支持回看上一页与
   assert.equal(cues.at(-1).expression, 'shy');
   assert.equal(reads.length, 1);
   assert.equal(panel.hidden, true);
+});
+
+test('CubismRenderer_WebGL VBO 缓存、isShaderLoaded 与上下文/模型重置回归', async () => {
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const frameworkRoot = resolve(fileURLToPath(root), '../../third_party/cubism-web-sdk/Framework/src');
+  const fwCache = new Map();
+  const fwContext = vm.createContext({
+    console, Float32Array, Uint16Array, Int32Array, Map, Set, Array,
+    TextDecoder, TextEncoder, setTimeout, clearTimeout, performance, atob,
+    WebGLBuffer: null,
+  });
+  vm.runInContext(readFileSync(new URL('assets/core/live2dcubismcore.js', root), 'utf8'), fwContext);
+  await new Promise(setImmediate);
+  const loadFw = (filename) => {
+    const abs = resolve(filename);
+    if (fwCache.has(abs)) return fwCache.get(abs).exports;
+    const mod = { exports: {} };
+    fwCache.set(abs, mod);
+    const out = ts.transpileModule(readFileSync(abs, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
+      fileName: abs,
+    }).outputText;
+    const req = (id) => loadFw(resolve(dirname(abs), `${id}.ts`));
+    vm.runInContext(`(function(require, module, exports) {\n${out}\n})`, fwContext, { filename: abs })(req, mod, mod.exports);
+    return mod.exports;
+  };
+  const { CubismRenderer_WebGL } = loadFw(resolve(frameworkRoot, 'rendering/cubismrenderer_webgl.ts'));
+  const { CubismShaderManager_WebGL } = loadFw(resolve(frameworkRoot, 'rendering/cubismshader_webgl.ts'));
+
+  const makeMockGl = () => {
+    let nextId = 1;
+    const ops = { created: [], deleted: [], bufferData: [], bufferSubData: [] };
+    const gl = {
+      ARRAY_BUFFER: 0x8892,
+      ELEMENT_ARRAY_BUFFER: 0x8893,
+      STATIC_DRAW: 0x88E4,
+      DYNAMIC_DRAW: 0x88E8,
+      FLOAT: 0x1406,
+      TEXTURE0: 0x84C0,
+      TEXTURE_2D: 0x0DE1,
+      ZERO: 0,
+      ONE: 1,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      isContextLost: () => false,
+      getExtension: () => null,
+      createBuffer: () => { const b = { id: nextId++ }; ops.created.push(b); return b; },
+      deleteBuffer: (b) => { if (b) ops.deleted.push(b); },
+      bindBuffer: () => {},
+      bufferData: (target, data, usage) => ops.bufferData.push({ target, bytes: data.byteLength, usage }),
+      bufferSubData: (target, offset, data) => ops.bufferSubData.push({ target, offset, bytes: data.byteLength }),
+      enableVertexAttribArray: () => {},
+      vertexAttribPointer: () => {},
+      useProgram: () => {},
+      activeTexture: () => {},
+      bindTexture: () => {},
+      uniform1i: () => {},
+      uniform4f: () => {},
+      uniformMatrix4fv: () => {},
+      blendFuncSeparate: () => {},
+      bindFramebuffer: () => {},
+    };
+    return { gl, ops };
+  };
+
+  const makeFakeModel = (vertCount = 8) => ({
+    isUsingMasking: () => false,
+    isUsingMaskingForOffscreen: () => false,
+    isBlendModeEnabled: () => false,
+    getDrawableCount: () => 2,
+    getOffscreenCount: () => 0,
+    getDrawableVertices: () => new Float32Array(vertCount),
+    getDrawableVertexUvs: () => new Float32Array(8),
+    getDrawableVertexIndices: () => new Uint16Array([0, 1, 2]),
+  });
+
+  const { gl: gl1, ops: ops1 } = makeMockGl();
+  const renderer = new CubismRenderer_WebGL();
+  assert.equal(renderer.isShaderLoaded(), false, '未 startUp 前着色器未就绪');
+  renderer.initialize(makeFakeModel(8));
+  renderer.startUp(gl1);
+
+  const shaderMgr = CubismShaderManager_WebGL.getInstance();
+  const shader = shaderMgr.getShader(gl1);
+  shader._isShaderLoaded = false;
+  assert.equal(renderer.isShaderLoaded(), false, 'shader 未加载完成时返回 false');
+  shader._isShaderLoaded = true;
+  assert.equal(renderer.isShaderLoaded(), true, 'shader 加载完成后返回 true');
+
+  const modelA = makeFakeModel(8);
+  renderer._drawFrameId = 1;
+  // 同帧调用两次顶点绑定（模拟 mask pass + draw pass）：仅首次创建并 bufferData，第二次复用跳过上传
+  shader.bindDrawableVertexBuffer(renderer, modelA, 0, 1);
+  shader.bindDrawableVertexBuffer(renderer, modelA, 0, 1);
+  shader.bindDrawableUvBuffer(renderer, modelA, 0, 2);
+  shader.bindDrawableUvBuffer(renderer, modelA, 0, 2);
+  shader.bindDrawableIndexBuffer(renderer, modelA, 0);
+  shader.bindDrawableIndexBuffer(renderer, modelA, 0);
+  const quad1 = renderer.getQuadIndexBuffer();
+  const quad2 = renderer.getQuadIndexBuffer();
+  assert.strictEqual(quad1, quad2, '离屏四边形索引缓冲应复用');
+  assert.equal(ops1.created.length, 4, 'vertex/uv/index/quad 各建一次缓冲');
+  assert.equal(ops1.bufferData.length, 4);
+  assert.equal(ops1.bufferSubData.length, 0);
+
+  // 跨帧等长顶点：仅走 bufferSubData；UV/Index 不再上传
+  renderer._drawFrameId = 2;
+  shader.bindDrawableVertexBuffer(renderer, modelA, 0, 1);
+  shader.bindDrawableUvBuffer(renderer, modelA, 0, 2);
+  shader.bindDrawableIndexBuffer(renderer, modelA, 0);
+  assert.equal(ops1.bufferData.length, 4);
+  assert.equal(ops1.bufferSubData.length, 1);
+  assert.equal(ops1.bufferSubData[0].bytes, 32);
+
+  // 跨帧顶点字节长度变化：回退 bufferData 重新分配
+  const modelLonger = makeFakeModel(12);
+  renderer._drawFrameId = 3;
+  shader.bindDrawableVertexBuffer(renderer, modelLonger, 0, 1);
+  assert.equal(ops1.bufferData.length, 5);
+  assert.equal(ops1.bufferData[4].bytes, 48);
+
+  // 切换新 GL 上下文调用 startUp(gl2)：必须删除 gl1 的全部缓存缓冲并清空缓存
+  const { gl: gl2, ops: ops2 } = makeMockGl();
+  renderer.startUp(gl2);
+  assert.equal(ops1.deleted.length, 4, 'startUp 切上下文时必须释放旧上下文全部 4 个缓存 VBO');
+  assert.equal(renderer._drawableBuffers.length, 0);
+  assert.equal(renderer._quadIndexBuffer, null);
+  assert.equal(renderer._drawFrameId, 0);
+
+  // 在 gl2 上重新上传，再调用 initialize(newModel) 切换模型：也必须释放并重置缓存
+  const shader2 = shaderMgr.getShader(gl2);
+  renderer._drawFrameId = 1;
+  shader2.bindDrawableVertexBuffer(renderer, modelA, 0, 1);
+  shader2.bindDrawableUvBuffer(renderer, modelA, 0, 2);
+  shader2.bindDrawableIndexBuffer(renderer, modelA, 0);
+  assert.equal(ops2.created.length, 3);
+  renderer.initialize(makeFakeModel(8));
+  assert.equal(ops2.deleted.length, 3, 'initialize 重绑模型时必须释放旧模型 VBO 缓存');
+  assert.equal(renderer._drawableBuffers.length, 0);
+
+  // 再次分配后 release() 全部释放
+  renderer._drawFrameId = 1;
+  shader2.bindDrawableVertexBuffer(renderer, modelA, 0, 1);
+  renderer.getQuadIndexBuffer();
+  renderer.release();
+  assert.equal(ops2.deleted.length, 5, 'release() 必须释放剩余全部缓存 VBO');
 });

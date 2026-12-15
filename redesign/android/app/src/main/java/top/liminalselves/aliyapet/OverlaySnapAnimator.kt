@@ -25,6 +25,16 @@ internal class OverlaySnapAnimator(
         cancel(notify = false)
         val params = getParams()
         val density = getDensity()
+        if (!xCss.isFinite() || !yCss.isFinite() || !density.isFinite() || density <= 0f) {
+            if (refreshChanged) {
+                try {
+                    updatePetWindow()
+                } catch (_: Exception) {
+                }
+            }
+            evalJs("window.__pet && window.__pet.onNativeSnapEnd && window.__pet.onNativeSnapEnd(true);")
+            return
+        }
         val fromX = params.x
         val fromY = params.y
         val toX = (xCss * density).roundToInt()

@@ -959,6 +959,51 @@ test('位打包编码、双缓冲掩码版本号、rAF 取消与画布矩形缓�
   assert.equal(typeof sentPayloads[0].dataBits, 'string');
   assert.equal(typeof sentPayloads[1].dataBits, 'string', '首次失败后下次心跳必须补传完整 dataBits');
   assert.equal(sentPayloads[2].dataBits, undefined, '成功后再发同版本才走 0 字节心跳');
+
+  // 7) publishHitMask 对浮点 winPhysX/winPhysY 取整，避免分数 DPI/弹球坐标触发 Rust i32 反序列化失败
+  const { publishHitMask } = load('pet/hit-mask-controller', {}, {
+    Uint8Array,
+    performance: { now: () => 123 },
+    window: { innerWidth: 400, innerHeight: 600 },
+  });
+  const roundedPayloads = [];
+  publishHitMask({
+    platform: 'tauri',
+    wrapWindow: false,
+    cols: 4,
+    alphaThreshold: 16,
+    canvas: null,
+    mirror: false,
+    modelReady: true,
+    skipSampling: false,
+    interactionBusy: false,
+    winPhysX: 123.75,
+    winPhysY: -45.25,
+    scaleFactor: 1.5,
+    chatLauncher: null,
+    shellSyncNotice: null,
+    getAndroidShell: () => null,
+    isPointerInteracting: () => true,
+    readCanvasRect: () => ({ left: 0, top: 0, width: 400, height: 600 }),
+    getExtraHitRects: () => [],
+    hitMaskCanvas: null,
+    hitMaskCtx: null,
+    hitMaskData: sampleMask,
+    hitMaskScratch: sampleMask,
+    hitMaskVersion: 1,
+    hitMaskRows: 2,
+    hitMaskLastMs: 0,
+    hitMaskSentMs: 0,
+    hitMaskGeometry: '',
+    hitMaskRect: { left: 10.4, top: 20.6, width: 100.2, height: 200.8 },
+    hitMaskInteracting: false,
+    hitMaskSend: (args) => roundedPayloads.push(args),
+  }, null);
+  assert.equal(roundedPayloads.length, 1);
+  assert.equal(Number.isInteger(roundedPayloads[0].winX), true);
+  assert.equal(Number.isInteger(roundedPayloads[0].winY), true);
+  assert.equal(roundedPayloads[0].winX, 124);
+  assert.equal(roundedPayloads[0].winY, -45);
 });
 
 test('Android 悬浮窗 hitMask：自适应分辨率，着色器/空帧保护，静置与自动动作零 GPU 回读，结构性变化即时刷新', () => {
@@ -1111,4 +1156,23 @@ test('Android 悬浮窗 hitMask：自适应分辨率，着色器/空帧保护，
   mode = 'left';
   now = 9300; app._maybeSendHitMask();
   assert.equal(reads, beforeCt + 1, '关闭穿透后检测到期间镜像变更，立刻补采');
+
+  // 6) 放大缩放补间期间窗口已扩到终点，首帧先采保底轮廓，补间结束后自动补采最终放大轮廓
+  const beforeScale = reads;
+  const beforeScaleSent = androidMasks.length;
+  win.innerWidth = 210;
+  win.innerHeight = 280;
+  app._canvas = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 210, height: 280 }) };
+  app._scaleTween = { from: 100, to: 140, start: 10000, settled: true };
+  mode = 'left';
+  now = 10020; app._maybeSendHitMask();
+  assert.equal(reads, beforeScale + 1, '外窗扩大首帧立即采保底轮廓');
+  assert.equal(androidMasks.length, beforeScaleSent + 1);
+  now = 10100; app._maybeSendHitMask();
+  assert.equal(reads, beforeScale + 1, '缩放补间中途不重复回读');
+  app._scaleTween = null;
+  mode = 'top';
+  now = 10250; app._maybeSendHitMask();
+  assert.equal(reads, beforeScale + 2, '缩放补间结束后必须补采最终静息轮廓，防止放大区域穿透');
+  assert.equal(androidMasks.length, beforeScaleSent + 2);
 });

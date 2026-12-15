@@ -11,13 +11,13 @@ const MAX_PATTERN_LENGTH = 512;
 const REGEX_CACHE_LIMIT = 256;
 const compiledRegexCache = new Map<string, RegExp | null>();
 
-function readQuantifier(pattern: string, start: number): { end: number; repeating: boolean } | null {
+function readQuantifier(pattern: string, start: number): { end: number; repeating: boolean; variable: boolean } | null {
   const ch = pattern[start];
   if (ch === '+' || ch === '*') {
-    return { end: start + (pattern[start + 1] === '?' ? 2 : 1), repeating: true };
+    return { end: start + (pattern[start + 1] === '?' ? 2 : 1), repeating: true, variable: true };
   }
   if (ch === '?') {
-    return { end: start + (pattern[start + 1] === '?' ? 2 : 1), repeating: false };
+    return { end: start + (pattern[start + 1] === '?' ? 2 : 1), repeating: false, variable: false };
   }
   if (ch === '{') {
     const match = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(start));
@@ -27,13 +27,13 @@ function readQuantifier(pattern: string, start: number): { end: number; repeatin
       const max = hasComma ? (match[2] === '' ? Infinity : Number(match[2])) : min;
       let end = start + match[0].length;
       if (pattern[end] === '?') end++;
-      return { end, repeating: max > 1 };
+      return { end, repeating: max > 1, variable: hasComma && max > min };
     }
   }
   return null;
 }
 
-/** 词法扫描检测嵌套重复量词（跳过转义与 [...] 字符类，覆盖多层括号与 {m,n}），防止灾难性回溯。 */
+/** 词法扫描检测嵌套重复量词（跳过转义、Unicode 花括号转义与 [...] 字符类，区分定长与变长量词），防止灾难性回溯。 */
 function isUnsafeNestedQuantifier(pattern: string): boolean {
   if (pattern.length > MAX_PATTERN_LENGTH) return true;
   const groupHasRepeat: boolean[] = [];
@@ -41,6 +41,14 @@ function isUnsafeNestedQuantifier(pattern: string): boolean {
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
     if (ch === '\\') {
+      const esc = pattern[i + 1];
+      if ((esc === 'u' || esc === 'p' || esc === 'P') && pattern[i + 2] === '{') {
+        const close = pattern.indexOf('}', i + 3);
+        if (close !== -1) {
+          i = close;
+          continue;
+        }
+      }
       i++;
       continue;
     }
@@ -74,7 +82,7 @@ function isUnsafeNestedQuantifier(pattern: string): boolean {
       const quant = readQuantifier(pattern, i + 1);
       if (quant) {
         if (quant.repeating && innerHasRepeat) return true;
-        if (groupHasRepeat.length > 0 && (innerHasRepeat || quant.repeating)) {
+        if (groupHasRepeat.length > 0 && (innerHasRepeat || quant.variable)) {
           groupHasRepeat[groupHasRepeat.length - 1] = true;
         }
         i = quant.end - 1;
@@ -85,7 +93,7 @@ function isUnsafeNestedQuantifier(pattern: string): boolean {
     }
     const quant = readQuantifier(pattern, i);
     if (quant) {
-      if (quant.repeating && groupHasRepeat.length > 0) {
+      if (quant.variable && groupHasRepeat.length > 0) {
         groupHasRepeat[groupHasRepeat.length - 1] = true;
       }
       i = quant.end - 1;

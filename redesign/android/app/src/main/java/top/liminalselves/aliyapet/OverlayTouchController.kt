@@ -151,11 +151,24 @@ internal class OverlayTouchController(
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     tapCandidate = false
                     lastTapAt = 0L
-                    // 多指不是拖动：未接管前作废本次手势，已在拖动的继续由首指驱动。
+                    // 多指不是拖动：未接管前作废本次手势，已在拖动的继续由首指驱动并拦截副指事件。
                     if (gesturePhase == OverlayGesturePolicy.Phase.PENDING) {
                         gesturePhase = OverlayGesturePolicy.Phase.VOID
                     }
-                    false
+                    nativeDragging
+                }
+
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val actionIdx = ev.actionIndex
+                    if (nativeDragging && ev.getPointerId(actionIdx) == dragPointerId) {
+                        tapCandidate = false
+                        lastTapAt = 0L
+                        gesturePhase = OverlayGesturePolicy.Phase.VOID
+                        finishNativeDrag(ev, actionIdx, cancelled = false, sampleFinalRaw = false)
+                        true
+                    } else {
+                        nativeDragging
+                    }
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -188,26 +201,17 @@ internal class OverlayTouchController(
                         lastTapAt = 0L
                     }
                     if (nativeDragging) {
-                        nativeDragging = false
-                        val d = getDensity().coerceAtLeast(1f)
-                        val dxCss = (params.x - dragStartParamX) / d
-                        val dyCss = (params.y - dragStartParamY) / d
-                        val upXCss = ev.x / d
-                        val upYCss = ev.y / d
+                        val idx = ev.findPointerIndex(dragPointerId)
                         val cancelled = ev.actionMasked == MotionEvent.ACTION_CANCEL
-                        if (!cancelled && ev.eventTime > dragVelocity.lastTimeMs &&
-                            (ev.rawX != dragVelocity.lastRawX || ev.rawY != dragVelocity.lastRawY)
-                        ) {
-                            dragVelocity.addSample(ev.rawX, ev.rawY, ev.eventTime, d)
-                        }
-                        val (releaseVx, releaseVy) = dragVelocity.releaseVelocity(ev.eventTime, cancelled)
-                        val maxSpeed = dragVelocity.maxSpeedCss
-                        evalJs(
-                            "window.AndroidShell?.ackNativeDragEnd?.($pinballDragEpoch); " +
-                                "window.__pet?.onNativeDragEnd(${jsNum(dxCss)}, ${jsNum(dyCss)}, ${jsNum(maxSpeed)}, $cancelled, ${jsNum(upXCss)}, ${jsNum(upYCss)}, ${jsNum(releaseVx)}, ${jsNum(releaseVy)});",
+                        finishNativeDrag(
+                            ev,
+                            pointerIndex = if (idx >= 0) idx else 0,
+                            cancelled = cancelled,
+                            sampleFinalRaw = !cancelled && idx == 0,
                         )
                         true
                     } else {
+                        dragPointerId = -1
                         false
                     }
                 }
@@ -231,6 +235,34 @@ internal class OverlayTouchController(
                 else -> false
             }
         }
+    }
+
+    /** 原生拖动收尾：仅按当前拖动指结算位移与松手速度，避免多指切换引入虚假速度尖峰。 */
+    private fun finishNativeDrag(
+        ev: MotionEvent,
+        pointerIndex: Int,
+        cancelled: Boolean,
+        sampleFinalRaw: Boolean,
+    ) {
+        nativeDragging = false
+        dragPointerId = -1
+        val params = getParams()
+        val d = getDensity().coerceAtLeast(1f)
+        val dxCss = (params.x - dragStartParamX) / d
+        val dyCss = (params.y - dragStartParamY) / d
+        val upXCss = ev.getX(pointerIndex) / d
+        val upYCss = ev.getY(pointerIndex) / d
+        if (sampleFinalRaw && ev.eventTime > dragVelocity.lastTimeMs &&
+            (ev.rawX != dragVelocity.lastRawX || ev.rawY != dragVelocity.lastRawY)
+        ) {
+            dragVelocity.addSample(ev.rawX, ev.rawY, ev.eventTime, d)
+        }
+        val (releaseVx, releaseVy) = dragVelocity.releaseVelocity(ev.eventTime, cancelled)
+        val maxSpeed = dragVelocity.maxSpeedCss
+        evalJs(
+            "window.AndroidShell?.ackNativeDragEnd?.($pinballDragEpoch); " +
+                "window.__pet?.onNativeDragEnd(${jsNum(dxCss)}, ${jsNum(dyCss)}, ${jsNum(maxSpeed)}, $cancelled, ${jsNum(upXCss)}, ${jsNum(upYCss)}, ${jsNum(releaseVx)}, ${jsNum(releaseVy)});",
+        )
     }
 
     /** 切换为完全穿透前，给当前手势补发 CANCEL 并复位本地状态。 */

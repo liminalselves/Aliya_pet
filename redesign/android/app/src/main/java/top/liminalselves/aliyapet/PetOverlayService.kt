@@ -399,10 +399,14 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
         hCss: Float,
         forceLayoutUpdate: Boolean = false,
     ) {
-        val x = (xCss * density).roundToInt()
-        val y = (yCss * density).roundToInt()
-        val w = (wCss * density).roundToInt().coerceAtLeast(8)
-        val h = (hCss * density).roundToInt().coerceAtLeast(8)
+        val d = density
+        if (!d.isFinite() || d <= 0f || !xCss.isFinite() || !yCss.isFinite() || !wCss.isFinite() || !hCss.isFinite()) {
+            return
+        }
+        val x = (xCss * d).roundToInt()
+        val y = (yCss * d).roundToInt()
+        val w = (wCss * d).roundToInt().coerceAtLeast(8)
+        val h = (hCss * d).roundToInt().coerceAtLeast(8)
         val rectChanged = x != params.x || y != params.y || w != params.width || h != params.height
         if (!rectChanged && !forceLayoutUpdate) return
         val sizeChanged = w != params.width || h != params.height
@@ -437,24 +441,27 @@ class PetOverlayService : android.app.Service(), ShellBridge.Host {
     }
 
     override fun moveWindowBy(dxCss: Float, dyCss: Float) {
-        if (!windowAttached) return
-        params.x += (dxCss * density).roundToInt()
-        params.y += (dyCss * density).roundToInt()
+        val d = density
+        if (!windowAttached || !d.isFinite() || d <= 0f || !dxCss.isFinite() || !dyCss.isFinite()) return
+        params.x += (dxCss * d).roundToInt()
+        params.y += (dyCss * d).roundToInt()
         updatePetWindow()
     }
 
     override fun setWindowSize(wCss: Float, hCss: Float) {
-        if (!windowAttached) return
-        params.width = (wCss * density).roundToInt().coerceAtLeast(8)
-        params.height = (hCss * density).roundToInt().coerceAtLeast(8)
+        val d = density
+        if (!windowAttached || !d.isFinite() || d <= 0f || !wCss.isFinite() || !hCss.isFinite()) return
+        params.width = (wCss * d).roundToInt().coerceAtLeast(8)
+        params.height = (hCss * d).roundToInt().coerceAtLeast(8)
         updatePetWindow()
         web.post { hitRegionController.applyTouchableRegion() }
     }
 
     override fun setWindowPos(xCss: Float, yCss: Float) {
-        if (!windowAttached) return
-        params.x = (xCss * density).roundToInt()
-        params.y = (yCss * density).roundToInt()
+        val d = density
+        if (!windowAttached || !d.isFinite() || d <= 0f || !xCss.isFinite() || !yCss.isFinite()) return
+        params.x = (xCss * d).roundToInt()
+        params.y = (yCss * d).roundToInt()
         updatePetWindow()
     }
 

@@ -19,6 +19,13 @@ internal class OverlayHitRegionController(
     companion object {
         /** Android 12L 及以下兼容路径：透明区穿透后恢复可触摸的延迟。 */
         private const val PASS_THROUGH_MS = 350L
+        /** 像素掩码单边维度上限，防止畸形跨桥输入导致 32 位乘法溢出或构建超大 Region 卡死主线程。 */
+        internal const val MAX_MASK_DIM = 512
+
+        internal fun isValidMaskDimensions(cols: Int, rows: Int, dataLen: Int): Boolean {
+            if (cols !in 1..MAX_MASK_DIM || rows !in 1..MAX_MASK_DIM) return false
+            return cols.toLong() * rows.toLong() == dataLen.toLong()
+        }
     }
 
     private data class HitMask(val cols: Int, val rows: Int, val data: ByteArray)
@@ -150,7 +157,7 @@ internal class OverlayHitRegionController(
 
     /** 前端上报像素占用掩码（0/1 字符串，cols×rows 覆盖整个窗口）。 */
     fun setHitMask(cols: Int, rows: Int, data: String) {
-        if (cols <= 0 || rows <= 0 || data.length != cols * rows) return
+        if (!isValidMaskDimensions(cols, rows, data.length)) return
         val prev = hitMask
         if (prev != null && prev.cols == cols && prev.rows == rows && prev.data.size == data.length) {
             var same = true

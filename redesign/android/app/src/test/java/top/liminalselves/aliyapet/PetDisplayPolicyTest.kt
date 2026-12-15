@@ -63,6 +63,12 @@ object PetDisplayPolicyTest {
         check(PetDisplaySettings.normalized(Float.NaN, false).opacity == 100f)
         check(PetDisplaySettings.normalized(Float.NEGATIVE_INFINITY, false).opacity == 100f)
         check(PetDisplaySettings.normalized(42.5f, false).opacity == 42.5f)
+        // OverlayHitRegionController 维度边界与 32 位乘法溢出防护
+        check(OverlayHitRegionController.isValidMaskDimensions(50, 67, 3350))
+        check(!OverlayHitRegionController.isValidMaskDimensions(0, 10, 0))
+        check(!OverlayHitRegionController.isValidMaskDimensions(513, 1, 513))
+        check(!OverlayHitRegionController.isValidMaskDimensions(65536, 65536, 0))
+        check(!OverlayHitRegionController.isValidMaskDimensions(65537, 65537, 131073))
         println("PetDisplayPolicyTest: all local JVM regression checks passed")
     }
 }

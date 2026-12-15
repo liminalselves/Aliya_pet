@@ -30,7 +30,7 @@ fn window_epoch_slot(label: &str) -> Option<&'static AtomicU64> {
     WINDOW_EPOCHS.get(idx)
 }
 
-fn current_epoch(label: &str) -> u64 {
+pub(crate) fn current_epoch(label: &str) -> u64 {
     window_epoch_slot(label)
         .map(|slot| slot.load(Ordering::Acquire))
         .unwrap_or(0)
@@ -80,14 +80,10 @@ fn is_window_ui_thread(win: &WebviewWindow) -> bool {
     }
 }
 
-/// 将隐藏窗口对应的 WebView2 按分层策略降内存或挂起。
-/// 若窗口当前仍可见或代次已递增则直接跳过，避免误作用于用户正在交互或刚唤醒加载中的界面。
-pub fn suspend_window(win: &WebviewWindow) {
-    let expected_epoch = current_epoch(win.label());
-    suspend_window_if_epoch(win, expected_epoch);
-}
-
-fn suspend_window_if_epoch(win: &WebviewWindow, expected_epoch: u64) {
+/// 按发起隐藏前快照的代次将隐藏窗口降内存或挂起。
+/// 若窗口当前仍可见或代次已递增（例如并发 `resume_window`）则直接跳过，
+/// 避免误作用于用户正在交互或刚唤醒尚未完成 `show()` 的界面。
+pub fn suspend_window_if_epoch(win: &WebviewWindow, expected_epoch: u64) {
     let Some(policy) = sleep_policy(win.label()) else {
         return;
     };
@@ -143,11 +139,12 @@ fn suspend_window_if_epoch(win: &WebviewWindow, expected_epoch: u64) {
 
 /// 显示窗口前按分层策略恢复 WebView2（`LowMemoryOnly` 恢复 NORMAL，`Suspend` 先 Resume 再恢复可见合成）。
 /// 先递增窗口代次以作废所有在途的延迟挂起/启动修剪；非 UI 线程调用时同步等待主线程执行完成。
-pub fn resume_window(win: &WebviewWindow) {
+/// 返回递增后的最新代次号，供调用方或后续关闭路径做代次守卫。
+pub fn resume_window(win: &WebviewWindow) -> u64 {
     let Some(policy) = sleep_policy(win.label()) else {
-        return;
+        return current_epoch(win.label());
     };
-    bump_epoch(win.label());
+    let epoch = bump_epoch(win.label());
     #[cfg(windows)]
     {
         use std::sync::mpsc;
@@ -201,6 +198,7 @@ pub fn resume_window(win: &WebviewWindow) {
     }
     #[cfg(not(windows))]
     let _ = (win, policy);
+    epoch
 }
 
 /// 提示 Windows 内存管理器把主进程中不再活跃的冷初始化页移出活跃工作集。
@@ -216,9 +214,13 @@ pub fn trim_process_working_set() {
 }
 
 /// 延迟挂起指定标签的隐藏窗口并修剪主进程工作集（给收尾 IPC/事件留出送达窗口）。
-/// 调度前快照代次，主线程真正挂起前校验代次未变且窗口仍隐藏。
-pub fn schedule_suspend_window(app: &AppHandle, label: &'static str, delay_ms: u64) {
-    let expected_epoch = current_epoch(label);
+/// 使用发起隐藏前快照的 `expected_epoch`，主线程真正挂起前校验代次未变且窗口仍隐藏。
+pub fn schedule_suspend_window_if_epoch(
+    app: &AppHandle,
+    label: &'static str,
+    delay_ms: u64,
+    expected_epoch: u64,
+) {
     let handle = app.clone();
     std::thread::spawn(move || {
         if delay_ms > 0 {
@@ -258,18 +260,25 @@ pub fn schedule_startup_trim(app: AppHandle) {
     });
 }
 
-/// 唤醒可能处于挂起态的吊坠窗口，供设置页开启吊坠前调用。
+/// 唤醒可能处于挂起态的吊坠窗口，供设置页开启吊坠或吊坠自启加载模型前调用。
+/// 返回最新唤醒代次号，供关闭时传给 `sleep_pendant` 防止跨 WebView IPC 乱序误挂起。
 #[tauri::command]
-pub fn wake_pendant(app: AppHandle) {
+pub fn wake_pendant(app: AppHandle) -> u64 {
     if let Some(win) = app.get_webview_window("pendant") {
-        resume_window(&win);
+        resume_window(&win)
+    } else {
+        bump_epoch("pendant")
     }
 }
 
-/// 吊坠关闭并隐藏后由前端通知挂起并回收内存。
+/// 吊坠关闭并隐藏后由前端通知挂起并回收内存；携带上次唤醒代次以拦截迟到的旧关闭消息。
 #[tauri::command]
-pub fn sleep_pendant(app: AppHandle) {
-    schedule_suspend_window(&app, "pendant", 250);
+pub fn sleep_pendant(app: AppHandle, expected_epoch: Option<u64>) {
+    let epoch = expected_epoch.unwrap_or_else(|| current_epoch("pendant"));
+    if current_epoch("pendant") != epoch {
+        return;
+    }
+    schedule_suspend_window_if_epoch(&app, "pendant", 250, epoch);
 }
 
 #[cfg(test)]
@@ -305,5 +314,13 @@ mod tests {
         // 模拟 wake_pendant 已执行、前端仍在异步加载模型尚未 show()：旧快照必须放弃挂起。
         assert!(!should_suspend_for_epoch("pendant", snap, false));
         assert!(should_suspend_for_epoch("pendant", next, false));
+
+        // 模拟隐藏前快照 hide_epoch 后并发 resume_window（show() 尚未落地）：
+        // 即使窗口此时仍不可见，旧 hide_epoch 也必须拦截挂起，避免打开后黑屏。
+        let records_hide_epoch = current_epoch("records");
+        let records_resumed = bump_epoch("records");
+        assert!(records_resumed > records_hide_epoch);
+        assert!(!should_suspend_for_epoch("records", records_hide_epoch, false));
+        assert!(should_suspend_for_epoch("records", records_resumed, false));
     }
 }

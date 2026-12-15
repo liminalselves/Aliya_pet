@@ -1625,8 +1625,8 @@ export class PetApp {
   private _persistDesktopPos(size?: { width: number; height: number }): void {
     if (this._dragging || this._windowResizeRecovery || this._windowGeometryError) return;
     const r = this._physStageRect(size);
-    this._settings.posX = this._winPhysX + Math.round(r.left);
-    this._settings.posY = this._winPhysY + Math.round(r.top);
+    this._settings.posX = Math.round(this._winPhysX) + Math.round(r.left);
+    this._settings.posY = Math.round(this._winPhysY) + Math.round(r.top);
     saveSettings(this._settings);
   }
 
@@ -2814,6 +2814,7 @@ export class PetApp {
       get interactionBusy() { return app._dragging || Boolean(app._interaction?.isBusy); },
       get actionPlaying() { return Boolean(app._model?.isActionPlaying); },
       get catEarTransitioning() { return Boolean(app._model?.isCatEarTransitioning); },
+      get scaleTweening() { return Boolean(app._scaleTween); },
       get fullClickThrough() { return app._fullClickThrough; },
       get catEarsVisible() { return app._catEarsVisible !== false; },
       get winPhysX() { return app._winPhysX; },

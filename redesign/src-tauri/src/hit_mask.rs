@@ -117,9 +117,14 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const MAX_MASK_DIM: u32 = 4096;
+
 fn expected_bits_len_for(cols: u32, rows: u32) -> Option<usize> {
+    if cols == 0 || rows == 0 || cols > MAX_MASK_DIM || rows > MAX_MASK_DIM {
+        return None;
+    }
     let cells = (cols as usize).checked_mul(rows as usize)?;
-    (cells > 0).then(|| cells.div_ceil(8))
+    Some(cells.div_ceil(8))
 }
 
 impl HitMask {
@@ -191,15 +196,27 @@ pub fn update_hit_mask(
         let m = map
             .entry(label.unwrap_or_else(|| "pet".to_string()))
             .or_default();
-        if let (Some(c), Some(r)) = (cols, rows) {
-            if let Some(encoded) = data_bits {
-                if let Some(decoded) = decode_base64(&encoded) {
-                    m.apply_bits(c, r, decoded);
+        let has_mask_payload =
+            cols.is_some() || rows.is_some() || data.is_some() || data_bits.is_some();
+        if has_mask_payload {
+            let applied = match (cols, rows) {
+                (Some(c), Some(r)) => {
+                    if let Some(encoded) = data_bits {
+                        decode_base64(&encoded)
+                            .is_some_and(|decoded| m.apply_bits(c, r, decoded))
+                    } else if let Some(cells) = data {
+                        expected_bits_len_for(c, r).is_some()
+                            && (c as usize).checked_mul(r as usize) == Some(cells.len())
+                            && m.apply_bits(c, r, pack_mask_bytes(&cells))
+                    } else {
+                        false
+                    }
                 }
-            } else if let Some(cells) = data {
-                if (c as usize).checked_mul(r as usize) == Some(cells.len()) {
-                    m.apply_bits(c, r, pack_mask_bytes(&cells));
-                }
+                _ => false,
+            };
+            // 畸形掩码包直接拒绝，不覆写已有 region / updated 或提前解除 awaiting_alpha。
+            if !applied {
+                return;
             }
         }
         m.interacting = interacting;
@@ -245,8 +262,8 @@ fn want_ignore_at(
     if m.full_click_through || m.awaiting_alpha {
         // 原生仍仅放行聊天按钮，绝不把人物剪影或 Canvas 矩形恢复为命中区。
         // 归一化边界跟随当前原生窗口移动、缩放和 DPI，不依赖旧 IPC 屏幕坐标。
-        let lx = (pt.0 - x) as f64;
-        let ly = (pt.1 - y) as f64;
+        let lx = (pt.0 as i64 - x as i64) as f64;
+        let ly = (pt.1 as i64 - y as i64) as f64;
         let over_launcher = w > 0
             && h > 0
             && lx >= 0.0
@@ -275,23 +292,23 @@ fn want_ignore_at(
     if w <= 0 || h <= 0 {
         return Some(false);
     }
-    let lx = pt.0 - x;
-    let ly = pt.1 - y;
-    if lx < 0 || ly < 0 || lx >= w || ly >= h {
+    let lx = pt.0 as i64 - x as i64;
+    let ly = pt.1 as i64 - y as i64;
+    if lx < 0 || ly < 0 || lx >= w as i64 || ly >= h as i64 {
         return None; // 光标在窗口外：保持当前状态
     }
     // 掩码区域外（固定容量外窗的透明部分）一律穿透，陈旧时也不回退。
     let (rx, ry, rw, rh) = m.region.unwrap_or((0, 0, w, h));
-    let (lx, ly) = (lx - rx, ly - ry);
-    if lx < 0 || ly < 0 || lx >= rw || ly >= rh {
+    let (lx, ly) = (lx - rx as i64, ly - ry as i64);
+    if lx < 0 || ly < 0 || lx >= rw as i64 || ly >= rh as i64 {
         return Some(true);
     }
     if stale || m.cols == 0 || m.rows == 0 {
         return Some(false);
     }
-    let gx = (lx as u32 * m.cols / rw as u32).min(m.cols - 1);
-    let gy = (ly as u32 * m.rows / rh as u32).min(m.rows - 1);
-    let idx = (gy * m.cols + gx) as usize;
+    let gx = ((lx as u64 * m.cols as u64) / rw as u64).min((m.cols - 1) as u64) as usize;
+    let gy = ((ly as u64 * m.rows as u64) / rh as u64).min((m.rows - 1) as u64) as usize;
+    let idx = gy.saturating_mul(m.cols as usize).saturating_add(gx);
     Some(!m.cell_opaque(idx).unwrap_or(true))
 }
 
@@ -579,9 +596,23 @@ mod tests {
         assert!(decode_base64("AAA=AQID").is_none());
         assert!(decode_base64("mg=A").is_none());
         assert_eq!(decode_base64("AQE="), Some(vec![0x01, 0x01]));
-        // 长度与 cols*rows 不匹配时拒绝覆写原有合法掩码
+        // 长度与 cols*rows 不匹配或维度超限时拒绝覆写原有合法掩码
         let mut guard = m;
         assert!(!guard.apply_bits(8, 8, vec![0xFF]));
+        assert!(!guard.apply_bits(MAX_MASK_DIM + 1, 1, vec![0xFF; (MAX_MASK_DIM as usize + 1).div_ceil(8)]));
         assert_eq!((guard.cols, guard.rows, guard.bits.len()), (4, 2, 1));
+        // 大坐标与最大合法维度组合下不溢出
+        let big = HitMask {
+            cols: MAX_MASK_DIM,
+            rows: 1,
+            bits: vec![0xFF; (MAX_MASK_DIM as usize).div_ceil(8)],
+            win_x: -100_000,
+            win_y: -100_000,
+            win_w: 200_000,
+            win_h: 200_000,
+            updated: Some(std::time::Instant::now()),
+            ..HitMask::default()
+        };
+        assert_eq!(want_ignore_at(Some(&big), (50_000, 0), None), Some(false));
     }
 }

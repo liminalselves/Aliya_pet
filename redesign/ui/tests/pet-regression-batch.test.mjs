@@ -964,6 +964,16 @@ test('启动恢复防出屏：拔掉副屏或分辨率缩小时自动拉回主�
     clamp({ x: -380, y: 200, width: 400, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
     { x: 0, y: 200, clamped: true },
   );
+  // 2b. 大缩放下仅透明渲染余量（100px < 单侧留白 ~168px）落在屏内、实体完全出屏 -> 必须拉回
+  assert.deepEqual(
+    clamp({ x: -700, y: 200, width: 800, height: 1200, scaleFactor: 1.5, renderMarginRatio: 1.39, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 0, y: 200, clamped: true },
+  );
+  // 2c. NaN 宽高安全早退，不传播 NaN
+  assert.deepEqual(
+    clamp({ x: 100, y: 200, width: Number.NaN, height: 600, scaleFactor: 1.5, workAreas: [primaryWa], fallback: primaryWa }),
+    { x: 100, y: 200, clamped: false },
+  );
   // 3. 分辨率从高分屏缩小：原右下角坐标贴边拉回新屏幕右下角
   assert.deepEqual(
     clamp({ x: 3200, y: 1800, width: 400, height: 600, scaleFactor: 1, workAreas: [{ x: 0, y: 0, width: 1920, height: 1040 }], fallback: { x: 0, y: 0, width: 1920, height: 1040 } }),
@@ -976,7 +986,7 @@ test('启动恢复防出屏：拔掉副屏或分辨率缩小时自动拉回主�
   );
 
   // 5. 端到端通过 applyDesktopGeometry 验证单屏拉回并覆写 localStorage，以及多屏保留
-  const runStartupRestore = async (monitors, savedPos) => {
+  const runStartupRestore = async (monitors, savedPos, { availableMonitorsError = false } = {}) => {
     const sf = 1.5;
     let pos = { x: 0, y: 0 };
     let size = { width: Math.round(400 * sf), height: Math.round(600 * sf) };
@@ -985,12 +995,19 @@ test('启动恢复防出屏：拔掉副屏或分辨率缩小时自动拉回主�
     const api = {
       currentMonitor: async () => primary,
       primaryMonitor: async () => primary,
-      availableMonitors: async () => monitors,
+      availableMonitors: async () => {
+        if (availableMonitorsError) throw new Error('monitor enumeration transient failure');
+        return monitors;
+      },
       PhysicalPosition: class { constructor(x, y) { this.x = x; this.y = y; } },
     };
     const core = {
       invoke: async (cmd, args) => {
-        if (cmd === 'set_pet_bounds') { pos = { x: args.x, y: args.y }; size = { width: args.w, height: args.h }; }
+        if (cmd === 'set_pet_bounds') {
+          assert.ok(Number.isInteger(args.x) && Number.isInteger(args.y), `set_pet_bounds 必须传整数坐标，实际 (${args.x}, ${args.y})`);
+          pos = { x: args.x, y: args.y };
+          size = { width: args.w, height: args.h };
+        }
       },
     };
     const settingsMod = load('settings');
@@ -1043,4 +1060,21 @@ test('启动恢复防出屏：拔掉副屏或分辨率缩小时自动拉回主�
   );
   assert.equal(dual.saved.posX, -1000, '副屏仍连接时应原样保留副屏位置');
   assert.equal(dual.saved.posY, 300);
+
+  // 6. 历史浮点存档恢复与弹球暂停持久化均须输出整数坐标，满足 Rust set_pet_bounds(i32) 契约
+  const floatRestored = await runStartupRestore(
+    [{ primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } }],
+    { x: 120.75, y: 240.25 },
+  );
+  assert.equal(floatRestored.saved.posX, 121, '恢复存档坐标取整落盘');
+  assert.equal(floatRestored.saved.posY, 240);
+
+  // 7. availableMonitors() 偶发异常时跳过出屏钳制，不得用主屏误覆盖合法副屏坐标
+  const enumFailed = await runStartupRestore(
+    [{ primary: true, scaleFactor: 1.5, workArea: { position: { x: 0, y: 0 }, size: { width: 2560, height: 1528 } } }],
+    { x: -1000, y: 300 },
+    { availableMonitorsError: true },
+  );
+  assert.equal(enumFailed.saved.posX, -1000, '显示器枚举失败时不得误把副屏坐标钳回主屏');
+  assert.equal(enumFailed.saved.posY, 300);
 });

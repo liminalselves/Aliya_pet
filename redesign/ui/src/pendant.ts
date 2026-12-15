@@ -63,6 +63,9 @@ let reducedMotionQuery: MediaQueryList | null = null;
 let tauriWindow: import('@tauri-apps/api/window').Window | null = null;
 let visibilityEpoch = 0;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
+let pendantAwake = false;
+let activeWakeEpoch = 0;
+let wakeInFlight: Promise<void> | null = null;
 
 function resizeCanvases(): void {
   const next = Math.min(window.devicePixelRatio || 1, 2);
@@ -352,10 +355,37 @@ function ensureModel(): Promise<void> {
   return loading;
 }
 
-function notifySleep(): void {
-  void import('@tauri-apps/api/core')
-    .then(m => m.invoke('sleep_pendant'))
-    .catch(() => {});
+function notifyWake(): Promise<void> {
+  const task = import('@tauri-apps/api/core')
+    .then(m => m.invoke<number>('wake_pendant'))
+    .then((epoch) => {
+      if (typeof epoch === 'number' && Number.isFinite(epoch)) activeWakeEpoch = epoch;
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (wakeInFlight === task) wakeInFlight = null;
+    });
+  wakeInFlight = task;
+  return task;
+}
+
+function notifySleep(expectedEpoch: number, callEpoch: number): void {
+  const send = () => {
+    if (callEpoch !== visibilityEpoch) return;
+    void import('@tauri-apps/api/core')
+      .then(m => m.invoke('sleep_pendant', { expectedEpoch }))
+      .catch(() => {});
+  };
+  if (wakeInFlight) {
+    void wakeInFlight.finally(() => {
+      if (callEpoch !== visibilityEpoch) return;
+      void import('@tauri-apps/api/core')
+        .then(m => m.invoke('sleep_pendant', { expectedEpoch: activeWakeEpoch }))
+        .catch(() => {});
+    });
+    return;
+  }
+  send();
 }
 
 /** 按设置显示/隐藏吊坠并调整窗口大小。 */
@@ -369,9 +399,25 @@ async function applySettings(s: PetSettings): Promise<void> {
     clearTimeout(hideTimer);
     hideTimer = null;
   }
-  if (s.pendantEnabled && !model) await ensureModel();
+  if (s.pendantEnabled && !pendantAwake) {
+    // 冷启动自启或重开时主动递增 Rust 唤醒代次，避免 >3.5s 模型加载期间被启动修剪误挂起，
+    // 同时记录本次代次用于关闭时校验，防止跨 WebView 的迟到 sleep_pendant 误杀新唤醒。
+    pendantAwake = true;
+    await notifyWake();
+    if (epoch !== visibilityEpoch) return;
+  }
+  if (s.pendantEnabled && !model) {
+    try {
+      await ensureModel();
+    } catch (error) {
+      if (epoch === visibilityEpoch) pendantAwake = false;
+      throw error;
+    }
+  }
   if (epoch !== visibilityEpoch) return;
   if (!s.pendantEnabled || !model?.isReady()) {
+    pendantAwake = false;
+    const sleepEpoch = activeWakeEpoch;
     if (stage.classList?.contains('visible') && !isReducedMotion()) {
       stage.classList.remove('visible');
       stage.classList.add('hiding');
@@ -381,7 +427,7 @@ async function applySettings(s: PetSettings): Promise<void> {
         stage.classList?.remove('hiding');
         stop();
         void tauriWindow?.hide()
-          .then(() => { if (epoch === visibilityEpoch) notifySleep(); })
+          .then(() => { if (epoch === visibilityEpoch) notifySleep(sleepEpoch, epoch); })
           .catch(() => {});
       }, 160);
       return;
@@ -390,7 +436,7 @@ async function applySettings(s: PetSettings): Promise<void> {
     stop();
     await tauriWindow.hide().catch(() => {});
     if (epoch !== visibilityEpoch) return;
-    notifySleep();
+    notifySleep(sleepEpoch, epoch);
     return;
   }
   model.setCatEarsVisible(s.showCatEars);

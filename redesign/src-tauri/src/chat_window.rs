@@ -139,8 +139,9 @@ pub fn on_pet_hidden(app: &AppHandle) {
     }
     if open {
         if let Some(chat) = app.get_webview_window("chat") {
+            let hide_epoch = crate::memory::current_epoch("chat");
             let _ = chat.hide();
-            crate::memory::schedule_suspend_window(app, "chat", 250);
+            crate::memory::schedule_suspend_window_if_epoch(app, "chat", 250, hide_epoch);
         }
     }
 }
@@ -308,11 +309,12 @@ pub fn show_chat(
 /// 隐藏 chat 窗口（保留页面状态）；广播关闭状态并复位 busy/typing。
 #[tauri::command]
 pub fn hide_chat(app: AppHandle, runtime: State<ChatRuntimeState>) -> Result<(), String> {
+    let hide_epoch = crate::memory::current_epoch("chat");
     if let Some(w) = app.get_webview_window("chat") {
         let _ = w.hide();
     }
     broadcast_open(&app, &runtime, false);
-    crate::memory::schedule_suspend_window(&app, "chat", 250);
+    crate::memory::schedule_suspend_window_if_epoch(&app, "chat", 250, hide_epoch);
     Ok(())
 }
 
