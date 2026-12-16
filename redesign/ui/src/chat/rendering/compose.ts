@@ -91,9 +91,10 @@ export function composeMessage(text: string, options: ComposeOptions): ComposedM
   // 2. 心率指令剥离
   const hr = extractHeartRate(content);
   content = hr.text;
-  // 3. 展示分段（仅 assistant 且会话开启分段输出）；表情名须真实存在才切分，避免 12:30:45 被拆散
+  // 3. 展示分段（仅 assistant 且会话开启分段输出）；表情名须真实存在才切分，避免 12:30:45 被拆散；
+  //    角色表情包不渲染时也不切分，记号随原文留在行内
   const segments = role === 'assistant' && options.segmented === true
-    ? splitAgentMessageIntoSegments(content, name => options.resolveEmoji?.(name) !== undefined)
+    ? splitAgentMessageIntoSegments(content, name => options.resolveEmoji?.(name) !== undefined, () => options.stickersEnabled)
     : [content];
 
   const draws: DrawPartInfo[] = [];

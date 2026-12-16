@@ -128,9 +128,10 @@ class RenderTask implements MskRendered {
   private get signal(): AbortSignal { return this.controller.signal; }
 
   private async start(): Promise<void> {
-    const emojiMap = await this.renderer.ensureEmojiMap(this.signal);
-    if (this.aborted) { this.finish(); return; }
     const ctx = this.renderer.context;
+    // 站点关闭表情包功能时与 MSK 一致：全站表情也按原文显示，不必加载表情表
+    const emojiMap = ctx.stickersEnabled === false ? EMPTY_EMOJI : await this.renderer.ensureEmojiMap(this.signal);
+    if (this.aborted) { this.finish(); return; }
     this.composed = composeMessage(this.input.text ?? '', {
       role: this.input.role,
       showGeneratedImages: ctx.showGeneratedImages,

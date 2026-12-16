@@ -56,6 +56,8 @@ let windX = 0;
 let windY = 0;
 let reducedMotionQuery: MediaQueryList | null = null;
 let tauriWindow: import('@tauri-apps/api/window').Window | null = null;
+let visibilityEpoch = 0;
+let hideTimer: ReturnType<typeof setTimeout> | null = null;
 
 function resizeCanvases(): void {
   const next = Math.min(window.devicePixelRatio || 1, 2);
@@ -152,7 +154,7 @@ function updatePhysicsWind(dt: number, reduce = false): void {
   const bDown = -fx * sin + fy * cos;
   // Cubism 粒子空间 y 向下，粒子受力 = 重力方向(静止时 (0,1)) × 加速度 + 风力；
   // 风力只补与静止竖直悬挂的差值，静止时为 0。
-  // 实测（16.physics3.json）：风力 +x 让发丝偏向模型 −x，所以 x 取反。
+  // 实测（aliya.physics3.json）：风力 +x 让发丝偏向模型 −x，所以 x 取反。
   let wx = -bx, wy = bDown - 1;
   const mag = Math.hypot(wx, wy);
   if (mag > MAX_WIND) { wx *= MAX_WIND / mag; wy *= MAX_WIND / mag; }
@@ -311,7 +313,7 @@ function stop(): void {
 let loading: Promise<void> | null = null;
 function ensureModel(): Promise<void> {
   loading ??= (async () => {
-    const url = '/live2d/aliya/16.model3.json';
+    const url = '/live2d/aliya/aliya.model3.json';
     const buffer = await (await fetch(url)).arrayBuffer();
     const m = new PetModel();
     await m.loadFromSetting(buffer, buffer.byteLength, url.substring(0, url.lastIndexOf('/') + 1), {
@@ -319,8 +321,9 @@ function ensureModel(): Promise<void> {
       frameBuffer: gl!.getParameter(gl!.FRAMEBUFFER_BINDING),
       shaderPath: '/shaders/',
     });
-    // 猫耳显隐跟主桌宠一致。
+    // 猫耳与黑框眼镜显隐跟主桌宠一致。
     m.setCatEarsVisible(settings.showCatEars, true);
+    m.setGlassesVisible?.(settings.showGlasses, true);
     m.update(0);
     attach = pickAttachVertex(m);
     model = m;
@@ -337,16 +340,40 @@ async function applySettings(s: PetSettings): Promise<void> {
   charHeight = pendantCharHeight(clampPendantScale(s.pendantScale));
   physics.config.ropeLength = clampPendantRope(s.pendantRopeLength);
   if (!tauriWindow) return;
+  const epoch = ++visibilityEpoch;
+  if (hideTimer !== null) {
+    clearTimeout(hideTimer);
+    hideTimer = null;
+  }
   if (s.pendantEnabled && !model) await ensureModel();
+  if (epoch !== visibilityEpoch) return;
   if (!s.pendantEnabled || !model?.isReady()) {
+    if (stage.classList?.contains('visible') && !isReducedMotion()) {
+      stage.classList.remove('visible');
+      stage.classList.add('hiding');
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        if (epoch !== visibilityEpoch) return;
+        stage.classList?.remove('hiding');
+        stop();
+        void tauriWindow?.hide().catch(() => {});
+      }, 160);
+      return;
+    }
+    stage.classList?.remove('visible', 'hiding');
     stop();
     await tauriWindow.hide().catch(() => {});
     return;
   }
   model.setCatEarsVisible(s.showCatEars);
+  model.setGlassesVisible?.(s.showGlasses);
+  const wasVisible = stage.classList?.contains('visible') ?? false;
+  stage.classList?.remove('hiding');
   // 窗口尺寸与位置由 Rust 光标线程管理（铺满光标所在显示器）。
   await tauriWindow.show().catch(() => {});
+  if (epoch !== visibilityEpoch) return;
   start();
+  if (!wasVisible) stage.classList?.add('visible');
 }
 
 async function main(): Promise<void> {

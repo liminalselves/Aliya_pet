@@ -71,7 +71,10 @@ export interface RenderContext {
   onHeartRate?: (range: { min: number; max: number }) => void;
   /** 角色贴纸解析（来自 sessions/show 的 characterStickers）；未提供时贴纸记号保持字面文本。 */
   resolveSticker?: (key: string) => DriveFileLike | undefined;
-  /** 显式开关贴纸渲染；默认由是否提供 resolveSticker 推断。 */
+  /**
+   * 站点表情包功能开关（meta.agentStickerEnabled）。false 时与 MSK 一致：角色表情包与全站表情
+   * 都按原文显示，分段时也不单独成页。缺省时角色表情包按是否提供 resolveSticker 推断。
+   */
   stickersEnabled?: boolean;
   /** 全站表情静态表；与 loadEmojis 二选一。 */
   emojis?: ReadonlyArray<CustomEmojiInfo>;

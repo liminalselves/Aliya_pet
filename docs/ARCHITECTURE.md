@@ -90,7 +90,9 @@ Android 桥（Kotlin `ShellBridge`）以 `addJavascriptInterface` 注入
 - `chat`、`settings`、`records`、`update`、`pendant` 都在 `tauri.conf.json` 随进程隐藏预创建；Windows
   命令线程不动态 `build()` 第二个 WebView2，避免已确认的死锁。
 - `settings` 与 `records` 使用正常原生窗口，可移动、可调整大小；关闭请求被壳拦截
-  为隐藏，下次打开保留页面实例。`chat` 仍是透明、无边框、锁定跟随 pet 的伴侣窗。
+  为隐藏，下次打开保留页面实例。`settings`、`records` 与非强制 `update` 经 `window_anim.rs`
+  （`show_window_animated` / `hide_window`）在隐藏预创建态保留 `WS_EX_LAYERED` 实现原生
+  淡入淡出与轻度位移过渡，并配置 `#141312` 窗口底色避免初开闪白；`chat` 仍是透明、无边框、锁定跟随 pet 的伴侣窗。
 - `records` 单独承载服务器时间线与托管配置的消息定位，避免长列表改变聊天伴侣窗
   的几何和点击穿透契约。
 - `update`（420×520）承载更新提示：pet 窗口透明穿透不能画 UI，检查结果经 Rust

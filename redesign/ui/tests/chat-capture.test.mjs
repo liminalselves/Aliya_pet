@@ -86,6 +86,7 @@ function harness({ reducedMotion = true } = {}) {
     async listAliyaSessions() { return []; }
     async post() { return {}; }
     async timeline() { return []; }
+    async stickersEnabled() { return true; }
     uploadFile(...args) { const pending = deferred(); uploads.push({ ...pending, args }); return pending.promise; }
     async messagesAround() { return []; }
   }

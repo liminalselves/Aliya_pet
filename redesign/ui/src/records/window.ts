@@ -141,7 +141,9 @@ class RecordsView {
         event.preventDefault();
         void this.load('manual');
       } else if (event.key === 'Escape' && platform === 'tauri') {
-        void import('@tauri-apps/api/window').then(m => m.getCurrentWindow().hide()).catch(() => {});
+        void import('@tauri-apps/api/core')
+          .then(m => m.invoke('hide_window'))
+          .catch(() => import('@tauri-apps/api/window').then(m => m.getCurrentWindow().hide()).catch(() => {}));
       }
     });
     window.addEventListener('focus', () => {
@@ -200,7 +202,7 @@ class RecordsView {
 
       if (navigate) {
         this.meta.textContent = '上下文定位';
-        const ready = await this.ensureRenderer(api, saved.session, operation);
+        const ready = await this.ensureRenderer(client, api, saved.session, operation);
         if (!ready) return;
         const messages = await client.messagesAround(saved.session.id, navigate.messageId!, operation.signal);
         if (operation.signal.aborted) return;
@@ -231,7 +233,7 @@ class RecordsView {
         if (stickToBottom) this.pinBottom();
         return;
       }
-      const ready = await this.ensureRenderer(api, saved.session, operation);
+      const ready = await this.ensureRenderer(client, api, saved.session, operation);
       if (!ready) return;
       const count = this.renderLatest(saved.session.id, messages, animate);
       this.signature = signature;
@@ -255,13 +257,15 @@ class RecordsView {
    * 拉取角色渲染配置并重建渲染器；返回 false 表示已中止。仅在确定要渲染时调用。
    * 已存会话带角色 id 时，会话详情与角色正则并行请求；缺失时仍先取详情里的角色 id。
    */
-  private async ensureRenderer(api: MskApiCaller, session: NonNullable<SavedContext['session']>, operation: AbortController): Promise<boolean> {
+  private async ensureRenderer(client: MskClient, api: MskApiCaller, session: NonNullable<SavedContext['session']>, operation: AbortController): Promise<boolean> {
+    const stickers = client.stickersEnabled(operation.signal).catch(() => true);
     const showDetail = () => api<{ characterStickers?: unknown; characterId?: string }>('agents/sessions/show', { sessionId: session.id }, operation.signal);
     const showCharacter = (characterId: string) => api<{ regexRules?: unknown }>('agents/characters/show', { characterId }, operation.signal)
       .catch(() => ({ regexRules: [] as unknown[] }));
     const [detail, character] = session.characterId
       ? await Promise.all([showDetail(), showCharacter(session.characterId)])
       : await showDetail().then(async d => [d, await showCharacter(d.characterId || ALIYA_CHARACTER_ID)] as const);
+    const stickersEnabled = await stickers;
     if (operation.signal.aborted) return false;
     this.clearRendering();
     this.renderer = new MskMessageRenderer({
@@ -269,6 +273,7 @@ class RecordsView {
       openUrl: url => { void openUrl(url); },
       onImageClick: url => { void openUrl(url); },
       regexRules: normalizeRegexRules(character.regexRules),
+      stickersEnabled,
       resolveSticker: buildStickerResolver(normalizeCharacterStickers(detail.characterStickers)),
       loadEmojis: signal => fetchCustomEmojis(api, signal),
       autoDraw: false,
@@ -536,7 +541,7 @@ if (platform === 'tauri') {
   await listen('records-open', () => {
     syncRecordsBackground();
     recordsBg?.refreshAuto();
-    playEnter();
+    // Windows 桌面端已由壳侧播放整窗淡入上浮，不再叠加壳级 opacity 淡入避免双重发暗。
     void view.load('open');
   });
 } else {

@@ -137,16 +137,22 @@ Aliya 角色与文风 ID 仍采用 `msk/client.ts` 的固定值，本地数据�
 设置窗口在 Tauri 启动时隐藏预创建，关闭只隐藏复用，避免 Windows 命令线程动态
 创建第二个 WebView2 的死锁问题。抽屉不进入贴附桌宠的聊天窗，因此不改变其尺寸
 和跟随规则。
-提供模型、生图、主动消息、记忆、世界书、规则、对话风格、会话八个面板。
+提供模型、生图、主动消息、记忆、世界书、规则、表情包、对话风格、会话九个面板。
+与 MSK 一致，站点关闭表情包功能（`meta.agentStickerEnabled`）时隐藏「表情包」页签，
+停在该页时切回「模型」；每次打开抽屉现读，读取失败保持现状。
 
 协议权威来源：`C:/Users/35581/Desktop/misskey/docs/agent-control-embed.md`。
 宿主实现位于 `msk/control.ts`、`control-drawer.ts` 与 `control-bridge.ts`：
 
-- iframe 加载 `/agents/embed/{sessionId}/{panel}`；收到 ready 后通过
-  `postMessage` 注入 token 和紫灰色主题，校验消息的 origin 与 source。
-  token 不进入 URL；已认证时切换面板用 `set-panel` 让 iframe 内部跳转
-  路由，不重载；未完成认证或点击重试时才销毁重建，关闭抽屉或页面
-  卸载时释放 iframe 与监听器。
+- iframe 加载 `/agents/embed/{sessionId}/{panel}`；设置页挂载即对 `MSK_BASE`
+  注入 `dns-prefetch` 与 `preconnect` 提前完成连接握手，并在已登录且已选会话时按平台温和预热
+  （Windows 预创建设置窗延后避开启动资源竞争，Android 打开设置页后短暂延后或直达 `#session-control` 立即加载，
+  进入聊天页签或悬停/聚焦入口按钮也即时预热）。收到 ready 后通过 `postMessage` 注入 token 和暮石暗色主题，
+  校验消息的 origin 与 source，token 不进入 URL。
+- 已认证时切换面板用 `set-panel` 让 iframe 内部跳转路由不重载；连接进行中切换页签保留在途加载，
+  认证完成后立即切到目标面板。关闭抽屉时同账号同会话的正常 iframe 保持挂载保活（`.warm:not([open])`
+  保留布局尺寸但不可见、不可点击也不可聚焦），再次打开免重连秒开；抽屉顶栏提供手动重载按钮按需刷新，
+  后台预热失败则静默清理。登出、切账号、切会话、删除会话或页面卸载时立即释放 iframe 与监听器。
 - 抽屉固定高度，内部页面自己滚动。认证错误或加载超时显示中文提示和重试入口。
 - 登录或选中会话变化会关闭旧面板；同账号令牌变化通过 update-token 更新。
 - 修改成功后刷新会话摘要并通知聊天重新读取上下文；删除当前会话后清理选择。
@@ -265,6 +271,8 @@ Aliya_web 相同。
   替换，非法规则跳过）、heart_rate 剥离并钳制 0-300、表情包
   （gif/apng 原图其余缩略图）、自定义 emoji、画图占位状态机
   （liveArrived 自动生成/历史只查状态）、MFM+Markdown、附件图片。
+  站点关闭表情包功能时，表情包与自定义 emoji 记号都按原文显示、分段不单独成页；
+  聊天窗进入会话、记录窗渲染时随其他请求并行现读开关，读取失败按开启处理。
   存储文本里的字面 `<br>` 等价换行（权威端 marked 当 HTML 放行；
   `render.ts` 在解析前还原成行，代码围栏内保持字面），其余 HTML
   仍全部转义。
@@ -282,7 +290,7 @@ Aliya_web 相同。
 
 ## Android
 
-主界面聊天、记录辅助页、八面板配置、双击返回、键盘与授权交接的权威说明
+主界面聊天、记录辅助页、九面板配置、双击返回、键盘与授权交接的权威说明
 及真机验收表见 [ANDROID.md](ANDROID.md)。悬浮窗只运行基础互动。
 
 ## 验证

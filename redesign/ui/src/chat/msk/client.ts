@@ -90,7 +90,7 @@ const KNOWN_ERRORS: Record<string, string> = {
 /** 幂等只读接口：网络层失败可安全重试。 */
 const READ_ONLY_PATHS = new Set([
   '/i', '/agents/sessions/list-mine', '/agents/sessions/show', '/agents/characters/show',
-  '/agents/messages/timeline', '/agents/styles/list-usable', '/emojis',
+  '/agents/messages/timeline', '/agents/styles/list-usable', '/emojis', '/meta',
 ]);
 
 /** 上传前的本地上限：与常见实例默认的 Drive 单文件上限同级，超出直接提示而不白传。 */
@@ -167,6 +167,12 @@ export class MskClient {
     const data = await this.post<Record<string, unknown>>('/i', {}, signal, 15_000);
     if (!data || typeof data.id !== 'string') fail('授权无效，请重新连接。');
     return { id: data.id, username: String(data.username ?? ''), name: data.name as string | undefined };
+  }
+
+  /** POST /api/meta：站点是否开启智能体表情包功能（关闭时 MSK 隐藏表情包页签，表情包记号按原文显示）。 */
+  async stickersEnabled(signal?: AbortSignal): Promise<boolean> {
+    const data = await this.post<{ agentStickerEnabled?: unknown }>('/meta', { detail: false }, signal, 15_000);
+    return data?.agentStickerEnabled === true;
   }
 
   /** POST /api/agents/sessions/list-mine。非官方实例不会持有官方 Aliya 角色，因此显示全部会话。 */

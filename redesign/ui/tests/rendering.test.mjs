@@ -506,6 +506,23 @@ test('渲染器：正则规则、表情懒加载缓存、分段占位符编号�
   assert.ok(!html2.includes('msk-emoji-img'));
 });
 
+test('站点关闭表情包功能：角色表情包与全站表情按原文显示、不单独成页，也不加载表情表', async () => {
+  let emojiLoads = 0;
+  const renderer = new MskMessageRenderer({
+    api: async () => null,
+    stickersEnabled: false,
+    resolveSticker: () => ({ url: 'https://files.example/wave.png', type: 'image/png' }),
+    loadEmojis: async () => { emojiLoads++; return [{ name: 'smile', url: 'https://f.example/s.png' }]; },
+  });
+  const html = await renderer.render({ sessionId: 's1', messageId: 'm1',
+    text: '早安[[agent_sticker key=wave]]你好:smile:', role: 'assistant', segmented: true }).settled;
+  assert.equal(emojiLoads, 0);
+  assert.doesNotMatch(html, /msk-sticker|msk-emoji-img|msk-segment-media/);
+  assert.match(html, /agent_sticker key=wave/);
+  assert.match(html, /:smile:/);
+  assert.equal(html.match(/class="msk-segment/g).length, 1);
+});
+
 test('MSK API 适配器：合并 i 字段、服务端错误带 code、连接失效识别', async () => {
   const client = load('chat/msk/client', {}, { AbortSignal, crypto });
   const { createMskApiCaller } = load('chat/rendering/api', { '../msk/client': client }, { AbortController });
