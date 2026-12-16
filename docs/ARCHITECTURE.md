@@ -92,7 +92,9 @@ Android 桥（Kotlin `ShellBridge`）以 `addJavascriptInterface` 注入
   命令线程不动态 `build()` 第二个 WebView2，避免已确认的死锁。
 - **隐藏窗口分层内存治理（`memory.rs`）**：`chat` / `settings` 隐藏时仅切 `SetMemoryUsageTargetLevel(LOW)` 保留零延迟打开与会话配置 iframe 保活；`records` / `update` / `pendant` 隐藏时关闭可见合成并 `TrySuspend`（不混用内存目标 API），显示前按代次守卫先 `Resume()` 后 `SetIsVisible(true)`（非 UI 线程同步等待落定），并在隐藏/启动落定后修剪主进程冷工作集。
 - `settings` 与 `records` 使用正常原生窗口，可移动、可调整大小；关闭请求被壳拦截
-  为隐藏并走原生 DWM 淡入淡出（`window_anim.rs`），下次打开保留页面实例。`chat` 仍是透明、无边框、关闭系统 DWM 过渡并锁定跟随 pet 的伴侣窗（`chat_window.rs`）。
+  为隐藏，下次打开保留页面实例。`settings`、`records` 与非强制 `update` 经 `window_anim.rs`
+  （`show_window_animated` / `hide_window`）在隐藏预创建态保留 `WS_EX_LAYERED` 实现原生
+  DWM 淡入淡出与轻度位移过渡，并配置 `#141312` 窗口底色避免初开闪白；`chat` 仍是透明、无边框、关闭系统 DWM 过渡并锁定跟随 pet 的伴侣窗（`chat_window.rs`）。
 - `records` 单独承载服务器时间线与托管配置的消息定位，避免长列表改变聊天伴侣窗
   的几何和点击穿透契约。
 - `update`（420×520）承载更新提示：pet 窗口透明穿透不能画 UI，检查结果经 Rust
