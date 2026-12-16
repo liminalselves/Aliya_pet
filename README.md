@@ -4,7 +4,7 @@
 
 <!-- Badge Row 1: Core Info -->
 [![GitHub](https://img.shields.io/badge/GitHub-liminalselves%2FAliya__pet-181717?logo=github&logoColor=white)](https://github.com/liminalselves/Aliya_pet)
-[![Version](https://img.shields.io/badge/version-0.5.0-orange)](https://github.com/liminalselves/Aliya_pet/blob/master/CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-orange)](https://github.com/liminalselves/Aliya_pet/blob/master/CHANGELOG.md)
 
 <!-- Badge Row 2: Platform -->
 [![Windows](https://img.shields.io/badge/Windows-10%2B-0078D6?logo=windows&logoColor=white)](https://github.com/liminalselves/Aliya_pet)
@@ -57,7 +57,7 @@ Aliya Pet 是一只基于官方 **Live2D Cubism Web SDK** 渲染的桌面宠物�
 - **自然表现**：视线跟随（身体跟着轻幅俯仰与侧转）、独立的约 5 秒静止释放、久静回神（`notice`）、张望 / 发呆动作、自动随机动作与每日互动状态。
 - **触摸与互动**：Android 短触摸按下即产生视线反馈，抬起后保留最后触点并平滑释放；持续移动、抚摸、点击、拖动和双击仍按原优先级仲裁。
 - **表情、动作、状态**：状态决定默认表情与待机动作（手动选择或按时段自动），表情和动作是临时表演，经 `window.petAI` 暴露给 AI / 自动化（见[动作库与资源](#动作库与资源)）。
-- **聊天（Misskey 智能体）**：GAL 式分页回复、表演指令驱动表情动作、会话记录 / 新建 / 切换与八面板托管配置——Windows 为独立窗口，Android 在主界面及辅助页；支持 Windows 截图预览、图片上传、粘贴与拖放附件。
+- **聊天（Misskey 智能体）**：GAL 式分页回复、表演指令驱动表情动作、会话记录 / 新建 / 切换与九面板托管配置——Windows 为独立窗口，Android 在主界面及辅助页；支持 Windows 截图预览、图片上传、粘贴与拖放附件。
 - **显示与穿透**：设置页支持人物透明度 0–100%、5% 步进和实时预览；独立的“人物完全穿透”开关仅作用于人物悬浮窗，不影响聊天、设置和独立台词气泡。0% 会安全降级为完全穿透，保留原始 Alpha 命中掩码。
 - **Windows 桌面集成**：透明无边框置顶窗口、托盘菜单、贴边吸附、镜像、开机自启、游戏模式（默认 `Ctrl+Alt+G`，开启后不拦截点击并收起聊天窗）与弹球模式（默认 `Ctrl+Alt+B`）全局快捷键；透明区域鼠标穿透，只有角色不透明像素才拦截鼠标；完全穿透和透明度使用 pet 专属原生命中策略，截图会校验窗口排除状态并恢复原始 Display Affinity。
 - **鼠标吊坠（仅 Windows）**：缩小的人物用绳子挂在鼠标指针上，随移动甩动，惯性力同时带动头发与裙摆；独立穿透窗口，不拦截点击，与主桌宠同时存在，默认关闭，设置页可调开关、大小和绳长。
@@ -190,7 +190,7 @@ docs/                        # 架构、构建、Android、聊天、动作接入
 | `docs/RELEASE.md` | 发布流程、更新签名密钥与应用内更新（发布服务接口） |
 | `docs/CHANGELOG-GUIDE.md` | 更新日志书写规范 |
 | `docs/ANDROID.md` | Android 壳设计（悬浮窗 / 前台服务 / JS 桥 / 权限） |
-| `docs/CHAT.md` | 聊天系统（Misskey 智能体、会话与八面板托管） |
+| `docs/CHAT.md` | 聊天系统（Misskey 智能体、会话与九面板托管） |
 | `docs/PERFORMANCE.md` | 表演指令协议（`[[agent_cue]]`，AI 回复驱动表情/动作） |
 | `docs/INTERACTION.md` | 普通互动规则（操作约定、手势生命周期与互斥） |
 | `docs/ACTIONS.md` | 动作接入指南（自编动作工程约束 + 余量重新测量） |
@@ -205,7 +205,7 @@ docs/                        # 架构、构建、Android、聊天、动作接入
 
 ## 动作库与资源
 
-- **动作库**：17 个动作（普通待机、情绪、视线张望 / 发呆与事件反应）是为当前 Aliya 模型自编的 motion3.json，由 `redesign/tools/gen-motions.py` 生成（设计要点与工程约束见 `docs/ACTIONS.md`）。其中 4 个用了模型自带的替换脸网格（鼓嘴/嘟嘴/哭眼/无语眼），脸部切换由 `actions.json` 的 `face` 时间轴驱动。视线类动作只在释放跟随后进入对应随机池，事件反应不会进入普通待机池。
+- **动作库**：18 个动作（普通待机、情绪、视线张望 / 发呆与事件反应）是为当前 Aliya 模型自编的 motion3.json，由 `redesign/tools/gen-motions.py` 生成（设计要点与工程约束见 `docs/ACTIONS.md`）。其中 4 个用了模型自带的替换脸网格（鼓嘴/嘟嘴/哭眼/无语眼），脸部切换由 `actions.json` 的 `face` 时间轴驱动。视线类动作只在释放跟随后进入对应随机池，事件反应不会进入普通待机池。
 - **表情与状态**：14 个 exp3.json 表情（`gen-expressions.py` 生成）+ 9 个状态（默认表情 + 待机动作池，定义在 `src/catalog.ts`），经 `window.petAI` 语义 API 暴露给 AI / 自动化（见 `docs/AI-API.md`）；设置窗口有对应的「表情与状态」控制面板。
 - **互动反应组**：点击 25 个细分部位、连点、拖动、抚摸、随机台词都按反应组播放（台词 + 表情 + 动作同时触发），数据在 `assets/interaction/reactions.json`（见 `docs/INTERACTION.md`）。
 
@@ -273,7 +273,7 @@ The official rendering pipeline (maintained by Live2D) replaces the old self-bui
 - **Natural behavior**: gaze following (with subtle body pitch and turn), an independent ~5-second idle release, long-idle wake-up (`notice`), look-around / daydream motions, automatic random motions and daily interaction state.
 - **Touch & interaction**: Android touch-down produces immediate gaze feedback; the last touch point is retained after release and fades back through the existing timer. Continuous movement, petting, clicks, dragging and double-tap arbitration remain intact.
 - **Expressions, motions, states**: a state sets the default expression and idle motions (chosen manually or automatically by time of day); expressions and motions are temporary performances, exposed to AI/automation via `window.petAI` (see [Motion Library & Assets](#motion-library--assets)).
-- **Chat (Misskey agent)**: GAL-style paged replies, performance-cue-driven expressions and motions, session log / creation / switching and eight-panel managed config — a separate window on Windows, in-app pages on Android; Windows screen-capture preview and image attachments support paste and drag-and-drop.
+- **Chat (Misskey agent)**: GAL-style paged replies, performance-cue-driven expressions and motions, session log / creation / switching and nine-panel managed config — a separate window on Windows, in-app pages on Android; Windows screen-capture preview and image attachments support paste and drag-and-drop.
 - **Display & click-through**: the settings page provides 0–100% character opacity in 5% steps with live preview, plus a separate full click-through switch that only affects the character overlay, not chat, settings or the standalone dialogue bubble. At 0%, the character safely falls back to full click-through while preserving the original alpha hit mask.
 - **Windows desktop integration**: transparent borderless always-on-top window, tray menu, edge snapping, mirroring, auto-start, Game Mode (default `Ctrl+Alt+G`, makes the pet click-through and hides chat) and Pinball Mode (default `Ctrl+Alt+B`) global hotkeys; click-through over transparent areas — only opaque character pixels capture the mouse; opacity and full click-through use a pet-specific native hit-test policy, and screen capture verifies and restores the original window Display Affinity.
 - **Mouse pendant (Windows only)**: a shrunken character hangs from the mouse cursor on a rope and swings with the motion, with the inertia also driving hair and skirt physics; it lives in its own click-through window, never intercepts clicks, coexists with the main pet, is off by default, and the settings page adjusts the switch, size and rope length.
@@ -405,7 +405,7 @@ See `docs/ARCHITECTURE.md` for more implementation details.
 | `docs/RELEASE.md` | Release process, updater signing keys and in-app updates (release-service API) |
 | `docs/CHANGELOG-GUIDE.md` | How to write CHANGELOG entries (user-facing, Chinese) |
 | `docs/ANDROID.md` | Android shell design (overlay / foreground service / JS bridge / permissions) |
-| `docs/CHAT.md` | Chat system (Misskey agent, sessions and eight-panel managed config) |
+| `docs/CHAT.md` | Chat system (Misskey agent, sessions and nine-panel managed config) |
 | `docs/PERFORMANCE.md` | Performance-cue protocol (`[[agent_cue]]`, AI-reply-driven expressions/motions) |
 | `docs/INTERACTION.md` | Local interaction rules (gestures, lifecycles and mutual exclusion) |
 | `docs/ACTIONS.md` | Motion integration guide (self-authored motion constraints + re-measuring the margin) |
@@ -416,7 +416,7 @@ See `docs/ARCHITECTURE.md` for more implementation details.
 
 ### Motion Library & Assets
 
-- **Motions**: the 17 motions under `redesign/ui/assets/live2d/aliya/motions/` cover idle, emotion, gaze look-around / daydream and event reactions. They are motion3.json files authored for the current Aliya model and generated by `redesign/tools/gen-motions.py` (design notes and constraints in `docs/ACTIONS.md`). Gaze motions enter the corresponding random pool only after gaze release; event reactions never enter the ordinary idle pool.
+- **Motions**: the 18 motions under `redesign/ui/assets/live2d/aliya/motions/` cover idle, emotion, gaze look-around / daydream and event reactions. They are motion3.json files authored for the current Aliya model and generated by `redesign/tools/gen-motions.py` (design notes and constraints in `docs/ACTIONS.md`). Gaze motions enter the corresponding random pool only after gaze release; event reactions never enter the ordinary idle pool.
 - **Expressions & states**: 14 exp3.json expressions (generated by `gen-expressions.py`) plus 9 states (default expression + idle motion pool, defined in `src/catalog.ts`), exposed to AI/automation via the `window.petAI` semantic API (see `docs/AI-API.md`); the settings window has a matching "Expressions & States" panel.
 - **Interaction reaction groups**: clicks on 25 body regions, repeated clicks, dragging, petting and random lines all play reaction groups (line + expression + motion together), stored in `assets/interaction/reactions.json` (see `docs/INTERACTION.md`).
 
